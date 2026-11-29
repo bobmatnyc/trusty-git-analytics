@@ -289,3 +289,40 @@ mod deferred_epics_and_work_gate {
         assert!(effort(&db, "TST-21").is_some(), "its sibling is scored");
     }
 }
+
+/// Pins current behaviour while JIRA rows carry no description (pending an
+/// owner decision): a 5-word JIRA title has no body to rescue it, so it is
+/// excluded as TERSE_TITLE, with a NULL `pm_name`, and never scored.
+#[test]
+fn a_five_word_jira_title_is_excluded_as_terse_without_a_description() {
+    let mut db = Database::open_in_memory().expect("db");
+    store(
+        &db,
+        vec![(
+            synced_issue(
+                "TST-30",
+                "Build the importer for staging",
+                "Story",
+                OLD,
+                None,
+                Some(3.0),
+                2,
+            ),
+            1,
+        )],
+    );
+    backfill(&mut db, scored_at());
+
+    let (reason, pm_name): (String, Option<String>) = db
+        .connection()
+        .query_row(
+            "SELECT exclusion_reason, pm_name FROM fact_pm_work \
+             WHERE work_item_id = 'TST-30' AND work_item_source = 'jira'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("classified");
+    assert_eq!(reason, "TERSE_TITLE");
+    assert_eq!(pm_name, None);
+    assert_eq!(effort(&db, "TST-30"), None);
+}
