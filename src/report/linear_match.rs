@@ -17,7 +17,8 @@
 //! A PR is credited to the developer its author login matches
 //! ([`DeveloperIndex::match_login`]); failing that, to the author of most of
 //! its stored commits; failing that, to the raw login, unmatched.
-//! The report carries names only, never an email or a key.
+//! The report carries names only, never an email or a key; a name that is
+//! itself an email address prints as the unnamed-assignee label (#280).
 //! Test: `linear_match_tests`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -145,8 +146,19 @@ pub fn compute_match_report(
     let (linear_ids, unmatched_linear_assignees) = linear_identities(conn, index)?;
     let unmatched_tga_authors = unmatched_authors(conn, config, &linear_ids, since, until)?;
 
-    let mut engineers: Vec<EngineerRow> = rows.into_values().collect();
+    // #280: one exit for every name the report prints, so an email-shaped
+    // name from any source (Linear display name, tga canonical name, PR
+    // login) renders as the #281 fallback, in text and JSON alike.
+    let mut engineers: Vec<EngineerRow> = rows
+        .into_values()
+        .map(|mut e| {
+            e.name = shown_name(e.name);
+            e
+        })
+        .collect();
     engineers.sort_by(|a, b| b.matched.cmp(&a.matched).then_with(|| a.name.cmp(&b.name)));
+    let unmatched_linear_assignees = shown_names(unmatched_linear_assignees);
+    let unmatched_tga_authors = shown_names(unmatched_tga_authors);
     Ok(MatchReport {
         since: since.map(|s| s.to_rfc3339()),
         until: until.map(|u| u.to_rfc3339()),
@@ -181,6 +193,40 @@ fn report_name(issue: &ClosedIssue) -> String {
         })
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| UNNAMED_ASSIGNEE.to_string())
+}
+
+/// `name`, or [`UNNAMED_ASSIGNEE`] when it carries an email address.
+fn shown_name(name: String) -> String {
+    if contains_email(&name) {
+        UNNAMED_ASSIGNEE.to_string()
+    } else {
+        name
+    }
+}
+
+/// [`shown_name`] over a sorted name list, deduplicated again because two
+/// email-shaped names collapse to the same label.
+fn shown_names(names: Vec<String>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(shown_name)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Whether any whitespace-separated token of `s` is an email address:
+/// `local@domain` with a non-empty local part and a dotted domain, after
+/// stripping the `<>()"',;` an address is often wrapped in.
+fn contains_email(s: &str) -> bool {
+    s.split_whitespace().any(|token| {
+        let t = token.trim_matches(|c: char| "<>()\"',;".contains(c));
+        t.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && !domain.contains('@')
+                && domain.split('.').filter(|p| !p.is_empty()).count() >= 2
+        })
+    })
 }
 
 fn engineer(rows: &mut BTreeMap<EngineerKey, EngineerRow>, key: EngineerKey) -> &mut EngineerRow {

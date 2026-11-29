@@ -241,3 +241,61 @@ fn match_report_never_prints_a_raw_linear_user_id() {
     let json = serde_json::to_string(&r).expect("json");
     assert!(!json.contains("usr-9b2e41c7"), "no Linear user id: {json}");
 }
+
+/// #280: a name that is itself an email address (a Linear assignee whose
+/// display name is an email, a tga author whose canonical name is one, or a
+/// PR login that is one) renders as "unnamed assignee" in every output.
+#[test]
+fn match_report_never_prints_an_email_shaped_name() {
+    let db = Database::open_in_memory().expect("db");
+    let c = db.connection();
+    c.execute(
+        "INSERT INTO linear_issues (identifier, title, state, team, team_key, fetched_at, \
+                                    linear_id, state_type, completed_at, assignee_name) \
+         VALUES ('PLA-11', 't', 'Done', 'Pace', 'PLA', '2026-01-01T00:00:00Z', 'PLA-11', \
+                 'completed', '2026-03-03T00:00:00Z', 'someone@example.com')",
+        [],
+    )
+    .expect("insert issue");
+    let author = insert_author(c, "dev@example.com", "dev@example.com", "[]");
+    commit(c, "s9", "rates", author);
+    insert_pr(
+        c,
+        "pacerevenue/rates",
+        9,
+        "Ghost <ghost@example.net>",
+        "2026-03-02T00:00:00Z",
+        "[]",
+    );
+    let index = DeveloperIndex::load(c, IdentityResolver::new(None)).expect("idx");
+    let r = compute_match_report(c, &config(), &index, None, None).expect("report");
+
+    let text = render_text(&r);
+    assert!(!text.contains('@'), "no email in text: {text}");
+    assert!(
+        text.contains("unnamed assignee (unmatched)"),
+        "email-shaped names use the #281 fallback: {text}"
+    );
+    let json = serde_json::to_string(&r).expect("json");
+    assert!(!json.contains('@'), "no email in json: {json}");
+}
+
+#[test]
+fn email_shaped_detects_addresses_but_not_names() {
+    for s in [
+        "someone@example.com",
+        " a.b@x.org ",
+        "Ghost <ghost@example.net>",
+    ] {
+        assert!(contains_email(s), "{s}");
+    }
+    for s in [
+        "Ada Lovelace",
+        "Team @ Org",
+        "ada-gh",
+        "@handle",
+        "x@localhost",
+    ] {
+        assert!(!contains_email(s), "{s}");
+    }
+}
