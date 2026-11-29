@@ -31,15 +31,22 @@ pub fn contains_email(s: &str) -> bool {
     s.split_whitespace().any(is_email_token)
 }
 
+/// Characters that join addresses into one whitespace-free token
+/// (`a@x.com,b@x.com`). Used only by [`mask_emails`].
+const ADDRESS_JOINERS: &[char] = &[',', ';', '/', '|'];
+
 /// `s` with every email-shaped token replaced by [`EMAIL_PLACEHOLDER`].
 ///
-/// Tokens are rejoined with single spaces, so the word count is preserved
-/// and the result has no address in any form.
+/// A whitespace-separated token is masked when it, or any part of it split
+/// on [`ADDRESS_JOINERS`], is an address: joined addresses otherwise read as
+/// one token whose domain holds a second `@`. Tokens are rejoined with
+/// single spaces, so the word count is preserved and the result has no
+/// address in any form. [`contains_email`] keeps the plain per-token rule.
 #[must_use]
 pub fn mask_emails(s: &str) -> String {
     s.split_whitespace()
         .map(|t| {
-            if is_email_token(t) {
+            if is_email_token(t) || t.split(ADDRESS_JOINERS).any(is_email_token) {
                 EMAIL_PLACEHOLDER
             } else {
                 t
@@ -77,5 +84,31 @@ mod tests {
             "Mail email then email"
         );
         assert_eq!(mask_emails("no address here"), "no address here");
+    }
+
+    /// Addresses joined without whitespace by `,` `;` `/` or `|` are one
+    /// token; the whole token becomes one placeholder.
+    #[test]
+    fn mask_replaces_addresses_joined_by_punctuation() {
+        let leaked: Vec<String> = [
+            "jane@example.com,bob@example.com",
+            "jane@example.com;bob@example.com",
+            "jane@example.com/bob@example.com",
+            "jane@example.com|bob@example.com",
+            "jane@example.com,bob@example.com;ops@example.com",
+            "see,jane@example.com",
+        ]
+        .iter()
+        .map(|joined| mask_emails(&format!("cc {joined} today")))
+        .filter(|masked| masked != "cc email today")
+        .collect();
+        assert!(leaked.is_empty(), "unmasked: {leaked:?}");
+    }
+
+    /// The #280 detection rule is unchanged by the masking widening.
+    #[test]
+    fn contains_email_keeps_its_rule_for_joined_addresses() {
+        assert!(!contains_email("a@b@c"));
+        assert!(contains_email("jane@example.com"));
     }
 }

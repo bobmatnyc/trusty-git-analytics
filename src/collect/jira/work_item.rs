@@ -584,6 +584,24 @@ pub(crate) mod tests {
         assert_masked(&stored, 4);
     }
 
+    /// Addresses joined by `,` `;` `/` or `|` with no space, in a string
+    /// description and in ADF prose.
+    #[test]
+    fn description_masks_addresses_joined_by_punctuation() {
+        for joined in [
+            "jane@example.com,bob@example.com",
+            "jane@example.com;bob@example.com",
+            "jane@example.com/bob@example.com",
+            "jane@example.com|bob@example.com",
+            "jane@example.com,bob@example.com;ops@example.com",
+        ] {
+            let prose = format!("cc {joined} today");
+            assert_masked(&stored_description(json!(prose)), 3);
+            let adf = adf_paragraph(json!([{"type": "text", "text": prose}]));
+            assert_masked(&stored_description(adf), 3);
+        }
+    }
+
     #[test]
     fn work_item_row_uses_the_collect_path_key() {
         let row = work_item_row(&changelog_issue(api_issue("TST-7", None, None)));
