@@ -274,7 +274,9 @@ pub fn persist_tickets(
     commit_refs: &HashMap<String, Vec<String>>,
     canonical: &HashMap<String, String>,
 ) -> crate::core::Result<usize> {
-    use crate::core::db::work_items::{link_commit_work_item, upsert_work_item};
+    use crate::core::db::work_items::{
+        link_commit_work_item, upsert_work_item, upsert_work_item_keeping_payload,
+    };
 
     if tickets.is_empty() {
         return Ok(0);
@@ -282,7 +284,15 @@ pub fn persist_tickets(
 
     let tx = db.connection_mut().transaction()?;
     for ticket in tickets {
-        upsert_work_item(&tx, &ticket_to_row(source, ticket))?;
+        let row = ticket_to_row(source, ticket);
+        // A JIRA row may already hold `tga jira sync`'s fuller payload and
+        // project; a thin collect fetch must not erase them. Other sources
+        // keep the plain replace.
+        if source == crate::collect::jira::work_item::WORK_ITEM_SOURCE {
+            upsert_work_item_keeping_payload(&tx, &row)?;
+        } else {
+            upsert_work_item(&tx, &row)?;
+        }
     }
 
     let stored: HashSet<&str> = tickets.iter().map(|t| t.id.as_str()).collect();
@@ -501,6 +511,63 @@ mod tests {
             "re-running refreshes rather than duplicates"
         );
 
+        let links: i64 = db
+            .connection()
+            .query_row("SELECT COUNT(*) FROM commit_work_items", [], |r| r.get(0))
+            .expect("count links");
+        assert_eq!(links, 1);
+    }
+
+    /// `tga collect` after `tga jira sync`: the collect run refreshes title,
+    /// status and type, but keeps the synced payload (story points, parent,
+    /// created), the synced project, and the commit link.
+    #[test]
+    fn collect_after_jira_sync_keeps_the_synced_payload() {
+        use crate::collect::jira::work_item::tests::{store_synced, synced_issue};
+        use crate::collect::pm_adapter::jira_ticket;
+        use crate::core::db::work_items::get_work_item;
+        use crate::core::{pm_effort, pm_work};
+
+        let mut db = Database::open_in_memory().expect("db");
+        store_synced(
+            &db,
+            synced_issue(
+                "TST-2",
+                "Build the importer for the staging tenant",
+                "Story",
+                "2026-01-03T09:00:00.000+0000",
+                Some("TST-1"),
+                Some(5.0),
+                0,
+            ),
+            0,
+        );
+        let collected = jira_ticket(crate::collect::jira::JiraIssue {
+            key: "TST-2".to_string(),
+            summary: "Build the importer for every tenant".to_string(),
+            status: "Done".to_string(),
+            issue_type: "Bug".to_string(),
+            story_points: Some(5.0),
+        });
+        let refs = HashMap::from([("sha1".to_string(), vec!["TST-2".to_string()])]);
+        let canonical = HashMap::from([("TST-2".to_string(), "TST-2".to_string())]);
+        persist_tickets(&mut db, "jira", &[collected], &refs, &canonical).expect("collect");
+
+        let row = get_work_item(db.connection(), "TST-2", "jira")
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.title, "Build the importer for every tenant");
+        assert_eq!(
+            (row.status.as_str(), row.item_type.as_str()),
+            ("Done", "Bug")
+        );
+        assert_eq!(row.project.as_deref(), Some("TST"), "synced project kept");
+        let effort = pm_effort::extract::extract_fields(row.raw_json.as_deref());
+        assert_eq!(effort.story_points, Some(5.0), "synced payload kept");
+        assert_eq!(effort.parent_key.as_deref(), Some("TST-1"));
+        assert!(pm_work::extract::extract_fields(row.raw_json.as_deref())
+            .created
+            .is_some());
         let links: i64 = db
             .connection()
             .query_row("SELECT COUNT(*) FROM commit_work_items", [], |r| r.get(0))

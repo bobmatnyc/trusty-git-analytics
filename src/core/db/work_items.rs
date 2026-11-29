@@ -73,6 +73,62 @@ pub fn upsert_work_item(conn: &Connection, item: &WorkItemRow) -> Result<()> {
     Ok(())
 }
 
+/// Upsert a work item without discarding a richer stored payload.
+///
+/// Why: `tga jira sync` stores `raw_json` as `{key, fields: {...}}` with
+/// story points, parent and created, plus the project key. `tga collect`
+/// later fetches the same ticket for a commit reference with a thin payload
+/// and no project. [`upsert_work_item`]'s `INSERT OR REPLACE` would let that
+/// collect run erase what the scorer reads.
+/// What: inserts a new row as [`upsert_work_item`] does. On a key conflict it
+/// updates the row in place (an UPDATE, so no dependent row is touched):
+/// title, status, item type, tags, url and `fetched_at` take the new values;
+/// `project` keeps the stored value when the new one is NULL; `raw_json`
+/// keeps the stored payload when it has a `fields` object and the new one
+/// does not. Idempotent.
+/// Test: `collect_after_jira_sync_keeps_the_synced_payload`.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] if the underlying SQL execution fails.
+pub fn upsert_work_item_keeping_payload(conn: &Connection, item: &WorkItemRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO work_items \
+         (id, source, title, status, item_type, tags, project, url, raw_json, fetched_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now')) \
+         ON CONFLICT(id, source) DO UPDATE SET \
+           title = excluded.title, \
+           status = excluded.status, \
+           item_type = excluded.item_type, \
+           tags = excluded.tags, \
+           url = excluded.url, \
+           project = COALESCE(excluded.project, work_items.project), \
+           raw_json = CASE \
+             WHEN (CASE WHEN json_valid(work_items.raw_json) \
+                        THEN json_type(work_items.raw_json, '$.fields') IS 'object' \
+                        ELSE 0 END) \
+              AND NOT (CASE WHEN json_valid(excluded.raw_json) \
+                            THEN json_type(excluded.raw_json, '$.fields') IS 'object' \
+                            ELSE 0 END) \
+             THEN work_items.raw_json ELSE excluded.raw_json END, \
+           fetched_at = excluded.fetched_at",
+        params![
+            item.id,
+            item.source,
+            item.title,
+            item.status,
+            item.item_type,
+            item.tags,
+            item.project,
+            item.url,
+            item.raw_json,
+        ],
+    )
+    .map_err(TgaError::from)?;
+    debug!(id = %item.id, source = %item.source, "upserted work item, payload kept");
+    Ok(())
+}
+
 /// Link a commit to a work item in `commit_work_items`.
 ///
 /// Uses `INSERT OR IGNORE` so duplicate links are silently dropped — the
@@ -262,6 +318,42 @@ mod tests {
         let jira_rows = list_work_items(db.connection(), "jira").expect("list jira");
         assert_eq!(jira_rows.len(), 1);
         assert_eq!(jira_rows[0].id, "2");
+    }
+
+    /// A payload with `fields` still replaces a stored one; a thin or NULL
+    /// payload does not.
+    #[test]
+    fn keeping_upsert_replaces_only_with_an_equally_rich_payload() {
+        let db = Database::open_in_memory().expect("open in-memory");
+        let mut item = sample("TST-1");
+        item.source = "jira".into();
+        item.raw_json = Some(r#"{"key":"TST-1","fields":{"created":"a"}}"#.into());
+        upsert_work_item_keeping_payload(db.connection(), &item).expect("insert");
+
+        let raw = |db: &Database| {
+            get_work_item(db.connection(), "TST-1", "jira")
+                .expect("get")
+                .expect("present")
+                .raw_json
+        };
+        for thin in [
+            None,
+            Some(r#"{"key":"TST-1"}"#.to_string()),
+            Some("not json".into()),
+        ] {
+            item.raw_json = thin;
+            upsert_work_item_keeping_payload(db.connection(), &item).expect("thin");
+            assert_eq!(
+                raw(&db).as_deref(),
+                Some(r#"{"key":"TST-1","fields":{"created":"a"}}"#)
+            );
+        }
+        item.raw_json = Some(r#"{"key":"TST-1","fields":{"created":"b"}}"#.into());
+        upsert_work_item_keeping_payload(db.connection(), &item).expect("rich");
+        assert_eq!(
+            raw(&db).as_deref(),
+            Some(r#"{"key":"TST-1","fields":{"created":"b"}}"#)
+        );
     }
 
     #[test]

@@ -118,8 +118,10 @@ fn extract_description(root: &Value, fields: Option<&Value>) -> Option<String> {
 /// tree whose prose lives in `text` leaves — while JIRA Server (v2), Linear
 /// and GitHub return a string, and Azure DevOps returns HTML. All four are
 /// reduced to words here so [`super::word_count`] measures prose rather than
-/// markup.
-fn description_text(value: &Value) -> Option<String> {
+/// markup. Public so `tga jira sync` stores the same text this extractor
+/// would read (`collect::jira::work_item`).
+#[must_use]
+pub fn description_text(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(strip_html_tags(s)),
         Value::Object(_) | Value::Array(_) => {

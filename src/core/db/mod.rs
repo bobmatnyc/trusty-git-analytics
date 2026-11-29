@@ -73,7 +73,7 @@ pub use pm_effort::{
 pub use pm_work::{load_candidates, summarize, upsert_pm_work, PmWorkCandidate, PmWorkRow};
 pub use work_items::{
     get_work_item, get_work_items_for_commit, link_commit_work_item, list_work_items,
-    upsert_work_item, WorkItemRow,
+    upsert_work_item, upsert_work_item_keeping_payload, WorkItemRow,
 };
 
 /// Wrapper around a [`rusqlite::Connection`] with project-standard pragmas

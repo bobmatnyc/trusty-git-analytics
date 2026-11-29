@@ -399,6 +399,31 @@ impl JiraAdapter {
     }
 }
 
+/// The [`PmTicket`] `tga collect` builds for one fetched JIRA issue.
+///
+/// Its `raw` payload is the thin `{key, summary, status, issuetype}` shape;
+/// `persist_tickets` keeps a richer `tga jira sync` payload over it.
+/// Test: `collect_after_jira_sync_keeps_the_synced_payload`.
+pub(crate) fn jira_ticket(issue: crate::collect::jira::JiraIssue) -> PmTicket {
+    let raw = serde_json::json!({
+        "key": issue.key,
+        "summary": issue.summary,
+        "status": issue.status,
+        "issuetype": issue.issue_type,
+    });
+    PmTicket {
+        id: issue.key,
+        title: issue.summary,
+        status: issue.status,
+        ticket_type: issue.issue_type,
+        labels: Vec::new(),
+        url: None,
+        project: None,
+        source: PmSource::Jira,
+        raw,
+    }
+}
+
 #[async_trait]
 impl PmAdapter for JiraAdapter {
     fn name(&self) -> &str {
@@ -411,25 +436,7 @@ impl PmAdapter for JiraAdapter {
 
     async fn fetch_ticket(&self, ticket_id: &str) -> Result<Option<PmTicket>, PmError> {
         match self.inner.fetch_issue(ticket_id).await {
-            Ok(Some(issue)) => {
-                let raw = serde_json::json!({
-                    "key": issue.key,
-                    "summary": issue.summary,
-                    "status": issue.status,
-                    "issuetype": issue.issue_type,
-                });
-                Ok(Some(PmTicket {
-                    id: issue.key,
-                    title: issue.summary,
-                    status: issue.status,
-                    ticket_type: issue.issue_type,
-                    labels: Vec::new(),
-                    url: None,
-                    project: None,
-                    source: PmSource::Jira,
-                    raw,
-                }))
-            }
+            Ok(Some(issue)) => Ok(Some(jira_ticket(issue))),
             Ok(None) => Ok(None),
             Err(e) => Err(collect_err_to_pm("jira", e)),
         }

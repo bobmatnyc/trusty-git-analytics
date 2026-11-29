@@ -9,7 +9,9 @@
 //!
 //! - `sync` — incremental (default) or full (`--backfill`/`--since`) ingest
 //!   of JIRA changelog status transitions and comments into
-//!   `fact_ticket_transitions` / `fact_jira_comment_detail`.
+//!   `fact_ticket_transitions` / `fact_jira_comment_detail`, plus one
+//!   `work_items` row per ticket for the PM effort tier
+//!   (`tga::collect::jira::work_item`).
 //! - `freshness` — the CRITICAL freshness assertion called out in the
 //!   issue: fails loudly (non-zero exit) if either fact table is empty or
 //!   its most recently *synced* row is older than a threshold.
@@ -38,6 +40,7 @@ use tga::collect::errors::CollectError;
 use tga::collect::jira::sync::{
     build_jql, plan_cursor, resolve_scope, validate_project_key, CursorPlan,
 };
+use tga::collect::jira::work_item::upsert_synced_work_item;
 use tga::collect::jira::{ChangelogIssue, JiraClient, JiraTransition};
 use tga::core::config::Config;
 use tga::core::db::{
@@ -80,10 +83,13 @@ const MAX_CONSECUTIVE_TICKET_FAILURES: usize = 10;
 // #5217: `Default` is what lets `audit::run_full_sweep` build this without clap.
 #[derive(Args, Debug, Default)]
 #[command(
-    about = "Sync JIRA status transitions and comments into fact_ticket_transitions / fact_jira_comment_detail.",
+    about = "Sync JIRA tickets, status transitions and comments into work_items / fact_ticket_transitions / fact_jira_comment_detail.",
     long_about = "Fetch JIRA changelog status transitions and full comment history for the\n\
 configured (or --project-overridden) project, and persist them into\n\
-`fact_ticket_transitions` and `fact_jira_comment_detail` in tga.db.\n\n\
+`fact_ticket_transitions` and `fact_jira_comment_detail` in tga.db. Each\n\
+synced ticket is also upserted into `work_items` (type, status, created,\n\
+parent and story points; no person fields) for `tga backfill pm-work` /\n\
+`pm-effort`.\n\n\
 Incremental by default: resumes from the stored `jira_sync_cursor` for the\n\
 project. Pass --backfill for a full historical pull (first-ever sync of a\n\
 project is always a full pull automatically, even without --backfill).\n\n\
@@ -294,6 +300,7 @@ pub async fn run_sync(config: Config, db: &mut Database, args: JiraSyncArgs) -> 
     let mut tickets_scanned = 0usize;
     let mut transitions_written = 0usize;
     let mut comments_ingested = 0usize;
+    let mut work_items_upserted = 0usize;
     let mut observed_updated: Vec<DateTime<Utc>> = Vec::new();
     // Ticket keys whose comments could not be ingested, and their `updated`
     // timestamps — the inputs the cursor clamp is computed from.
@@ -310,6 +317,15 @@ pub async fn run_sync(config: Config, db: &mut Database, args: JiraSyncArgs) -> 
         if let Some(u) = issue.updated {
             observed_updated.push(u);
         }
+
+        // The `work_items` row comes from the search response alone, so it
+        // is written before the per-ticket reads that can fail: a ticket
+        // whose comments fail still has honest type, status, parent and
+        // story-point data. Upsert keyed (key, 'jira'): a re-run adds no row.
+        if !args.dry_run {
+            upsert_synced_work_item(db.connection(), issue)?;
+        }
+        work_items_upserted += 1;
 
         // Repair a truncated embedded changelog HERE rather than inside the
         // search walk (issue #4084, PR #4155 review). Doing it in the walk
@@ -430,8 +446,8 @@ pub async fn run_sync(config: Config, db: &mut Database, args: JiraSyncArgs) -> 
 
     println!(
         "JIRA sync ({project_key}): {tickets_scanned} ticket(s) scanned, \
-         {transitions_written} transition(s), {comments_ingested} comment(s), \
-         {} failed ticket(s){}.",
+         {work_items_upserted} work item(s), {transitions_written} transition(s), \
+         {comments_ingested} comment(s), {} failed ticket(s){}.",
         failed_tickets.len(),
         if args.dry_run {
             " [dry-run: no writes]"

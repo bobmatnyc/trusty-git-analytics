@@ -1063,3 +1063,172 @@ mod partial_failure {
         );
     }
 }
+
+// ---- work_items projection (S1) -----------------------------------------
+
+mod work_items_e2e {
+    use super::*;
+    use tga::collect::jira::work_item::tests::{jira_config, mock_jira, synced_issue};
+    use tga::core::db::{link_commit_work_item, upsert_work_item, WorkItemRow};
+
+    fn args(dry_run: bool) -> JiraSyncArgs {
+        JiraSyncArgs {
+            dry_run,
+            ..Default::default()
+        }
+    }
+
+    fn two_tickets() -> Vec<serde_json::Value> {
+        vec![
+            synced_issue(
+                "TST-1",
+                "Plan the importer rollout across tenants",
+                "Epic",
+                "2026-01-02T09:00:00.000+0000",
+                None,
+                None,
+                1,
+            ),
+            synced_issue(
+                "TST-2",
+                "Build the importer for the staging tenant",
+                "Story",
+                "2026-01-03T09:00:00.000+0000",
+                Some("TST-1"),
+                Some(5.0),
+                2,
+            ),
+        ]
+    }
+
+    fn jira_rows(db: &Database) -> i64 {
+        db.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM work_items WHERE source = 'jira'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count")
+    }
+
+    #[tokio::test]
+    async fn run_sync_upserts_one_work_item_per_synced_ticket() {
+        let server = mock_jira(two_tickets(), &[]).await;
+        let mut db = Database::open_in_memory().expect("open");
+        run_sync(jira_config(&server.uri()), &mut db, args(false))
+            .await
+            .expect("sync");
+
+        assert_eq!(jira_rows(&db), 2);
+        let row = tga::core::db::get_work_item(db.connection(), "TST-2", "jira")
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.item_type, "Story");
+        assert_eq!(row.project.as_deref(), Some("TST"));
+        let raw = row.raw_json.expect("raw_json");
+        // D3k: the reporter as its account id only; no other person detail.
+        assert!(raw.contains(r#""reporter":"000000:test-pm-1""#), "{raw}");
+        for banned in [
+            "assignee",
+            "creator",
+            "displayName",
+            "emailAddress",
+            "accountId",
+            "example.com",
+        ] {
+            assert!(!raw.contains(banned), "{banned} reached raw_json: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_sync_run_adds_no_work_items() {
+        let server = mock_jira(two_tickets(), &[]).await;
+        let mut db = Database::open_in_memory().expect("open");
+        let url = server.uri();
+        run_sync(jira_config(&url), &mut db, args(false))
+            .await
+            .expect("first");
+        assert_eq!(jira_rows(&db), 2);
+        let mut second = args(false);
+        second.backfill = true;
+        run_sync(jira_config(&url), &mut db, second)
+            .await
+            .expect("second");
+        assert_eq!(jira_rows(&db), 2, "a re-run must add 0 rows");
+    }
+
+    #[tokio::test]
+    async fn sync_dry_run_writes_no_work_items() {
+        let server = mock_jira(two_tickets(), &[]).await;
+        let mut db = Database::open_in_memory().expect("open");
+        run_sync(jira_config(&server.uri()), &mut db, args(true))
+            .await
+            .expect("dry run");
+        assert_eq!(jira_rows(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn the_search_request_names_an_explicit_field_list() {
+        let server = mock_jira(two_tickets(), &[]).await;
+        let mut db = Database::open_in_memory().expect("open");
+        run_sync(jira_config(&server.uri()), &mut db, args(true))
+            .await
+            .expect("dry run");
+        let requests = server.received_requests().await.expect("recorded");
+        let search = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/search/jql"))
+            .expect("a search request");
+        let body: serde_json::Value = serde_json::from_slice(&search.body).expect("json body");
+        let fields: Vec<&str> = body["fields"]
+            .as_array()
+            .expect("fields is a list")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for wanted in ["parent", "customfield_10016", "description", "reporter"] {
+            assert!(fields.contains(&wanted), "missing {wanted}: {fields:?}");
+        }
+        for banned in ["*all", "*navigable", "assignee", "creator"] {
+            assert!(!fields.contains(&banned), "requested {banned}: {fields:?}");
+        }
+    }
+
+    /// A ticket `tga collect` already stored for a commit keeps its commit
+    /// link when the sync refreshes it, and the row gains the full payload.
+    #[tokio::test]
+    async fn sync_refreshes_a_collect_path_row_and_keeps_its_commit_link() {
+        let server = mock_jira(two_tickets(), &[]).await;
+        let mut db = Database::open_in_memory().expect("open");
+        upsert_work_item(
+            db.connection(),
+            &WorkItemRow {
+                id: "TST-2".into(),
+                source: "jira".into(),
+                title: "Build the importer for the staging tenant".into(),
+                status: "To Do".into(),
+                item_type: "Story".into(),
+                tags: None,
+                project: None,
+                url: None,
+                raw_json: Some(
+                    r#"{"key":"TST-2","summary":"x","status":"To Do","issuetype":"Story"}"#.into(),
+                ),
+            },
+        )
+        .expect("collect-path row");
+        link_commit_work_item(db.connection(), "abc123", "TST-2", "jira").expect("link");
+
+        run_sync(jira_config(&server.uri()), &mut db, args(false))
+            .await
+            .expect("sync");
+
+        assert_eq!(jira_rows(&db), 2);
+        let linked =
+            tga::core::db::get_work_items_for_commit(db.connection(), "abc123").expect("lookup");
+        assert_eq!(linked.len(), 1, "the commit link survives the refresh");
+        assert_eq!(linked[0].status, "In Progress");
+        let effort = tga::core::pm_effort::extract::extract_fields(linked[0].raw_json.as_deref());
+        assert_eq!(effort.story_points, Some(5.0));
+    }
+}
