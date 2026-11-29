@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 
 use crate::collect::jira::model::{ChangelogApiFields, ChangelogIssue};
 use crate::core::db::work_items::{upsert_work_item, WorkItemRow};
+use crate::core::email::{mask_emails, EMAIL_PLACEHOLDER};
 use crate::core::pm_effort::thresholds::STORY_POINT_FIELD_IDS;
 
 /// `work_items.source` for every row this module builds.
@@ -79,7 +80,8 @@ pub struct JiraWorkItemFields {
     /// `fields.parent.key`.
     pub parent_key: Option<String>,
     /// `fields.description` flattened to plain text, without ADF mention
-    /// nodes (they carry a display name). `None` when absent or empty.
+    /// nodes and with every email address replaced by `email` (see
+    /// [`scrub_adf`], [`mask_emails`]). `None` when absent or empty.
     pub description: Option<String>,
     /// `fields.reporter.accountId`, the opaque account id only.
     pub reporter_account_id: Option<String>,
@@ -108,10 +110,12 @@ impl JiraWorkItemFields {
             description: fields
                 .description
                 .take()
-                .map(without_mentions)
+                .map(scrub_adf)
                 .as_ref()
                 .and_then(crate::core::pm_work::extract::description_text)
-                .map(|d| d.trim().to_string())
+                // Covers a plain-string description and any address typed
+                // in ADF prose without a link mark.
+                .map(|d| mask_emails(&d))
                 .filter(|d| !d.is_empty()),
             reporter_account_id: fields
                 .reporter
@@ -123,26 +127,52 @@ impl JiraWorkItemFields {
     }
 }
 
-/// `value` with every ADF `mention` node removed.
+/// `value` with the person data an ADF tree can carry taken out, before it
+/// is flattened to text.
 ///
-/// A mention node keeps the mentioned user's display name in `attrs.text`,
-/// which the ADF flattener would otherwise copy into the description.
-fn without_mentions(value: Value) -> Value {
+/// - A `mention` node is dropped: it keeps the mentioned user's display
+///   name in `attrs.text`.
+/// - A text node linked to a `mailto:` target has each word of its visible
+///   text replaced by [`EMAIL_PLACEHOLDER`]: JIRA Cloud auto-links a typed
+///   address, so that text is usually the address itself, and one
+///   placeholder per word keeps the word count the scorer reads.
+///
+/// Addresses outside a link mark are masked after flattening, by
+/// [`mask_emails`].
+fn scrub_adf(value: Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
                 .filter(|n| n.get("type").and_then(Value::as_str) != Some("mention"))
-                .map(without_mentions)
+                .map(scrub_adf)
                 .collect(),
         ),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, without_mentions(v)))
-                .collect(),
-        ),
+        Value::Object(mut map) => {
+            if links_to_mailto(&map) {
+                if let Some(Value::String(text)) = map.get("text") {
+                    let words = text.split_whitespace().count().max(1);
+                    let masked = vec![EMAIL_PLACEHOLDER; words].join(" ");
+                    map.insert("text".into(), Value::String(masked));
+                }
+            }
+            Value::Object(map.into_iter().map(|(k, v)| (k, scrub_adf(v))).collect())
+        }
         other => other,
     }
+}
+
+/// Whether an ADF node carries a `link` mark with a `mailto:` href.
+fn links_to_mailto(node: &Map<String, Value>) -> bool {
+    node.get("marks")
+        .and_then(Value::as_array)
+        .is_some_and(|marks| {
+            marks.iter().any(|m| {
+                m.pointer("/attrs/href")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| h.trim_start().to_ascii_lowercase().starts_with("mailto:"))
+            })
+        })
 }
 
 /// The `raw_json` payload for one ticket: `{key, fields: {...}}`.
@@ -456,7 +486,8 @@ pub(crate) mod tests {
         assert_eq!(work.reporter.as_deref(), Some(REPORTER_ID));
         assert_eq!(
             work.description.as_deref(),
-            Some("Import the staging tenant data nightly and report failures")
+            // The mailto-linked node's three words become placeholders.
+            Some("Import the staging tenant data nightly email email email")
         );
         assert_eq!(row.item_type, "Story");
         assert_eq!(row.status, "In Progress");
@@ -495,6 +526,62 @@ pub(crate) mod tests {
             "the assignee leaked into {raw}"
         );
         assert!(!raw.contains("customfield_99999"), "unlisted field leaked");
+    }
+
+    /// The stored description for an issue whose `fields.description` is
+    /// `description`.
+    fn stored_description(description: Value) -> String {
+        let mut issue = api_issue("TST-40", None, None);
+        issue["fields"]["description"] = description;
+        let raw = work_item_row(&changelog_issue(issue))
+            .raw_json
+            .expect("raw_json");
+        let tree: Value = serde_json::from_str(&raw).expect("json");
+        tree["fields"]["description"]
+            .as_str()
+            .expect("a stored description")
+            .to_string()
+    }
+
+    fn adf_paragraph(nodes: Value) -> Value {
+        json!({"type": "doc", "version": 1,
+               "content": [{"type": "paragraph", "content": nodes}]})
+    }
+
+    /// No email-shaped token survives into the stored description, and the
+    /// word count the effort scorer reads is unchanged.
+    fn assert_masked(stored: &str, expected_words: usize) {
+        assert!(!stored.contains('@'), "an email survived: {stored}");
+        assert!(
+            !stored.contains("example.com"),
+            "an email survived: {stored}"
+        );
+        assert_eq!(pm_work::word_count(stored), expected_words, "{stored}");
+    }
+
+    #[test]
+    fn description_masks_an_email_that_is_the_visible_link_text() {
+        let stored = stored_description(adf_paragraph(json!([
+            {"type": "text", "text": "Escalate to "},
+            {"type": "text", "text": "jane@example.com",
+             "marks": [{"type": "link", "attrs": {"href": "mailto:jane@example.com"}}]},
+            {"type": "text", "text": " on failure"}
+        ])));
+        assert_masked(&stored, 5);
+    }
+
+    #[test]
+    fn description_masks_a_bare_email_in_adf_prose() {
+        let stored = stored_description(adf_paragraph(json!([
+            {"type": "text", "text": "Ask ops@example.com for staging access"}
+        ])));
+        assert_masked(&stored, 5);
+    }
+
+    #[test]
+    fn description_masks_a_bare_email_in_a_string_description() {
+        let stored = stored_description(json!("Mail help@example.com, then retry."));
+        assert_masked(&stored, 4);
     }
 
     #[test]

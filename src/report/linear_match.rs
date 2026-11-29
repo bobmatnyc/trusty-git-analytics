@@ -31,6 +31,8 @@ use crate::collect::linear::closed_weekly::{assignee_identities, closed_issues, 
 use crate::collect::linear::developer::DeveloperIndex;
 use crate::collect::pm_adapter::scope::bound_source;
 use crate::core::config::{split_github_slug, Config};
+// #280: the one email-shape rule, shared with the JIRA description masking.
+use crate::core::email::contains_email;
 use crate::core::errors::{Result, TgaError};
 
 /// PR coverage in Linear-bound repos.
@@ -213,19 +215,6 @@ fn shown_names(names: Vec<String>) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
-}
-
-/// Whether any whitespace-separated token of `s` is an email address:
-/// `local@domain` with a non-empty local part, a non-empty domain and no
-/// second `@`, after stripping the `<>()"',;` an address is often wrapped in.
-// #280: a single-label domain (`jdoe@corp`) is an address too.
-fn contains_email(s: &str) -> bool {
-    s.split_whitespace().any(|token| {
-        let t = token.trim_matches(|c: char| "<>()\"',;".contains(c));
-        t.split_once('@').is_some_and(|(local, domain)| {
-            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-        })
-    })
 }
 
 fn engineer(rows: &mut BTreeMap<EngineerKey, EngineerRow>, key: EngineerKey) -> &mut EngineerRow {

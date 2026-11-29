@@ -339,10 +339,14 @@ mod description_and_reporter {
         assert_eq!(effort(&db, "TST-31"), None);
     }
 
-    /// Bot detection keys on the stored reporter, which for JIRA is the
-    /// account id: an automation account id is excluded before scoring.
+    /// Covers the name-marker rule only: bot detection matches markers such
+    /// as `automation` in the stored reporter, which for JIRA is the account
+    /// id. The synthetic id here carries a marker; production JIRA account
+    /// ids are opaque and will not, so this does not show that real
+    /// automation accounts are excluded (that needs `accountType`, pending a
+    /// ruling).
     #[test]
-    fn a_jira_ticket_from_an_automation_account_is_excluded() {
+    fn a_reporter_id_carrying_a_bot_marker_is_excluded() {
         let mut db = Database::open_in_memory().expect("db");
         let issue = with_reporter(
             synced_issue(

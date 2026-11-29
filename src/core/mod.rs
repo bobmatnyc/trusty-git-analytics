@@ -23,6 +23,7 @@ pub(crate) mod creds;
 pub mod db;
 pub mod effort;
 pub mod effort_percentile;
+pub mod email;
 pub mod errors;
 pub mod http;
 pub mod inspect;
