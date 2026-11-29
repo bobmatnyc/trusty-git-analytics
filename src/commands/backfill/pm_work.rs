@@ -54,6 +54,7 @@ pub(super) fn backfill_pm_work(db: &mut Database, dry_run: bool) -> anyhow::Resu
             title: &candidate.title,
             description: fields.description.as_deref(),
             reporter: fields.reporter.as_deref(),
+            reporter_account_type: candidate.reporter_account_type.as_deref(),
             human_transitioned: candidate.human_transitioned,
         });
         let row = PmWorkRow {
