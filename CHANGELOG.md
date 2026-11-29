@@ -6,6 +6,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.10.0] — 2026-11-28
+
+### Added
+
+- `tga jira sync` now upserts one `work_items` row (source `jira`) for every ticket it syncs, so `tga backfill pm-work` and `tga backfill pm-effort` score JIRA tickets, not only commit-referenced ones. The search requests an explicit field list (summary, issue type, status, created, parent, description, reporter and the known story-point fields); `raw_json` holds `{key, fields}` with issue type, status, created, parent key, story points, the description as plain text and the reporter as its account id. In the stored description, mentions are dropped and every email address, linked or typed, is replaced by the word `email`. No reporter display name or email, and no assignee or creator, is stored. A re-run adds no rows; `--dry-run` writes none (#295).
+- A later `tga collect` that fetches the same JIRA ticket for a commit reference updates its title, status and type but keeps the synced `raw_json` and project, so story points, parent, created, description and reporter survive. Other sources keep the plain replace (#295).
+- For JIRA tickets, `tga backfill pm-work` now reads the synced description and reporter account id: a short title with a description counts as meaningful, and `pm_name` on JIRA `fact_pm_work` and `fact_pm_effort` rows is the reporter account id. The description also feeds the effort score's description term. The bot-reporter filter matches name markers, which opaque JIRA account ids do not carry, so it does not yet exclude JIRA automation accounts (#295).
+
+### Fixed
+
+- `tga linear match-report` no longer prints an email address when a name is itself one (a Linear display name, a tga canonical name or a PR login): such a name renders as `unnamed assignee`, in text and JSON output (#280).
+
 ## [10.9.0] — 2026-11-23
 
 ### Breaking
