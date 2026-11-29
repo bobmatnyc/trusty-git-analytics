@@ -281,6 +281,13 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "linear_closed_weekly",
         sql: include_str!("../sql/0042_linear_closed_weekly.sql"),
     },
+    // D3t: JIRA reporter account type for the pm-work bot filter; additive,
+    // see the SQL file header.
+    Migration {
+        version: 43,
+        name: "work_items_reporter_account_type",
+        sql: include_str!("../sql/0043_work_items_reporter_account_type.sql"),
+    },
 ];
 
 /// Ensure the `schema_migrations` bookkeeping table exists.

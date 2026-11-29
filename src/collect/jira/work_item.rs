@@ -17,6 +17,9 @@
 //! Owner ruling D3k: it stores the description as plain text and the
 //! reporter as its opaque account id only. No display name, email,
 //! assignee or creator reaches it, even when the server returns them.
+//! Owner ruling D3t adds the reporter's account type, stored in its own
+//! `work_items.reporter_account_type` column (migration v43), not in
+//! `raw_json`.
 //!
 //! Test: `tests` below; the sync-level tests live in
 //! `commands::jira::tests::work_items_e2e`.
@@ -26,7 +29,9 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 
 use crate::collect::jira::model::{ChangelogApiFields, ChangelogIssue};
-use crate::core::db::work_items::{upsert_work_item, WorkItemRow};
+use crate::core::db::work_items::{
+    set_reporter_account_type, upsert_work_item_keeping_payload, WorkItemRow,
+};
 use crate::core::email::{mask_emails, EMAIL_PLACEHOLDER};
 use crate::core::pm_effort::thresholds::STORY_POINT_FIELD_IDS;
 
@@ -85,6 +90,10 @@ pub struct JiraWorkItemFields {
     pub description: Option<String>,
     /// `fields.reporter.accountId`, the opaque account id only.
     pub reporter_account_id: Option<String>,
+    /// `fields.reporter.accountType` verbatim (`atlassian`, `app`,
+    /// `customer`). `None` when the reporter or the field is absent; never
+    /// guessed.
+    pub reporter_account_type: Option<String>,
     /// Story-point values keyed by custom-field ID. Only IDs in
     /// [`STORY_POINT_FIELD_IDS`] with a number or string value.
     pub story_points: BTreeMap<String, Value>,
@@ -93,6 +102,10 @@ pub struct JiraWorkItemFields {
 impl JiraWorkItemFields {
     /// Take the projection fields out of one wire-form `fields` object.
     pub(crate) fn from_api(fields: &mut ChangelogApiFields) -> Self {
+        let (reporter_account_id, reporter_account_type) = fields
+            .reporter
+            .take()
+            .map_or((None, None), |r| (r.account_id, r.account_type));
         let story_points = STORY_POINT_FIELD_IDS
             .iter()
             .filter_map(|id| {
@@ -117,11 +130,10 @@ impl JiraWorkItemFields {
                 // in ADF prose without a link mark.
                 .map(|d| mask_emails(&d))
                 .filter(|d| !d.is_empty()),
-            reporter_account_id: fields
-                .reporter
-                .take()
-                .and_then(|r| r.account_id)
-                .filter(|id| !id.trim().is_empty()),
+            reporter_account_id: reporter_account_id.filter(|id| !id.trim().is_empty()),
+            reporter_account_type: reporter_account_type
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
             story_points,
         }
     }
@@ -240,17 +252,29 @@ pub fn work_item_row(issue: &ChangelogIssue) -> WorkItemRow {
 ///
 /// The one write `tga jira sync` makes to `work_items`; the scorer tests
 /// store tickets through it too, so they exercise the sync's own write.
+/// It upserts in place ([`upsert_work_item_keeping_payload`]), then records
+/// the reporter account type ([`set_reporter_account_type`]), which keeps a
+/// stored type when this payload carries none.
 ///
 /// # Errors
 ///
-/// Returns [`crate::core::TgaError::DbError`] if the upsert fails.
+/// Returns [`crate::core::TgaError::DbError`] if either write fails.
 /// Test: `a_re_sync_after_scoring_adds_no_rows`,
-/// `run_sync_upserts_one_work_item_per_synced_ticket`.
+/// `run_sync_upserts_one_work_item_per_synced_ticket`,
+/// `a_re_sync_without_account_type_keeps_the_stored_one`.
 pub fn upsert_synced_work_item(
     conn: &rusqlite::Connection,
     issue: &ChangelogIssue,
 ) -> crate::core::Result<()> {
-    upsert_work_item(conn, &work_item_row(issue))
+    // D3t: an in-place update, not INSERT OR REPLACE, so a stored account
+    // type survives a later payload that omits it.
+    upsert_work_item_keeping_payload(conn, &work_item_row(issue))?;
+    set_reporter_account_type(
+        conn,
+        &issue.key,
+        WORK_ITEM_SOURCE,
+        issue.work_item.reporter_account_type.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -600,6 +624,121 @@ pub(crate) mod tests {
             let adf = adf_paragraph(json!([{"type": "text", "text": prose}]));
             assert_masked(&stored_description(adf), 3);
         }
+    }
+
+    /// `issue` whose reporter object is `reporter` verbatim.
+    fn with_reporter_object(mut issue: Value, reporter: Value) -> Value {
+        issue["fields"]["reporter"] = reporter;
+        issue
+    }
+
+    /// D3t: `accountType` is read verbatim; a missing field, or a missing
+    /// reporter, is `None` and never a guessed value.
+    #[test]
+    fn reporter_account_type_is_parsed_or_left_none() {
+        let parse = |reporter: Value| {
+            let issue = with_reporter_object(api_issue("TST-50", None, None), reporter);
+            changelog_issue(issue).work_item.reporter_account_type
+        };
+        assert_eq!(
+            parse(json!({"accountId": REPORTER_ID, "accountType": "app"})).as_deref(),
+            Some("app")
+        );
+        assert_eq!(
+            parse(json!({"accountId": REPORTER_ID, "accountType": "atlassian"})).as_deref(),
+            Some("atlassian")
+        );
+        assert_eq!(parse(json!({"accountId": REPORTER_ID})), None);
+        assert_eq!(
+            parse(json!({"accountId": REPORTER_ID, "accountType": null})),
+            None
+        );
+        assert_eq!(
+            parse(json!({"accountId": REPORTER_ID, "accountType": " "})),
+            None
+        );
+        assert_eq!(parse(Value::Null), None);
+    }
+
+    /// D3t, matching the D1f collect rule: a re-sync with an account type
+    /// updates it; one without keeps the stored value, as does a later
+    /// `tga collect` of the same ticket.
+    #[test]
+    fn a_re_sync_without_account_type_keeps_the_stored_one() {
+        use crate::core::db::work_items::get_reporter_account_type;
+        let db = crate::core::db::Database::open_in_memory().expect("db");
+        let conn = db.connection();
+        let sync = |reporter: Value| {
+            let issue = with_reporter_object(api_issue("TST-51", None, None), reporter);
+            upsert_synced_work_item(conn, &changelog_issue(issue)).expect("sync");
+        };
+        let stored = || get_reporter_account_type(conn, "TST-51", "jira").expect("get");
+
+        sync(json!({"accountId": REPORTER_ID}));
+        assert_eq!(stored(), None, "a missing field stores NULL");
+        sync(json!({"accountId": REPORTER_ID, "accountType": "app"}));
+        assert_eq!(stored().as_deref(), Some("app"));
+        sync(json!({"accountId": REPORTER_ID}));
+        assert_eq!(stored().as_deref(), Some("app"), "NULL must not overwrite");
+        sync(json!({"accountId": REPORTER_ID, "accountType": "atlassian"}));
+        assert_eq!(
+            stored().as_deref(),
+            Some("atlassian"),
+            "a new value updates"
+        );
+
+        let collected = crate::collect::pm_adapter::jira_ticket(crate::collect::jira::JiraIssue {
+            key: "TST-51".to_string(),
+            summary: "Build the importer".to_string(),
+            status: "Done".to_string(),
+            issue_type: "Story".to_string(),
+            story_points: None,
+        });
+        let mut db = db;
+        crate::collect::work_item_pipeline::persist_tickets(
+            &mut db,
+            "jira",
+            &[collected],
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        )
+        .expect("collect");
+        assert_eq!(
+            get_reporter_account_type(db.connection(), "TST-51", "jira")
+                .expect("get")
+                .as_deref(),
+            Some("atlassian"),
+            "a collect fetch keeps the synced account type"
+        );
+    }
+
+    /// D3t end to end: an `app` reporter, stored as an opaque account id
+    /// that no name pattern matches, is excluded by the pm-work bot filter.
+    #[test]
+    fn an_app_reporter_is_classed_as_a_bot_by_pm_work() {
+        let db = crate::core::db::Database::open_in_memory().expect("db");
+        let issue = with_reporter_object(
+            api_issue("TST-52", None, None),
+            json!({"accountId": "000000:test-app-1", "accountType": "app"}),
+        );
+        store_synced(&db, issue, 0);
+        let candidates = crate::core::db::load_candidates(db.connection()).expect("load");
+        let c = candidates
+            .iter()
+            .find(|c| c.id == "TST-52")
+            .expect("candidate");
+        let fields = pm_work::extract::extract_fields(c.raw_json.as_deref());
+        let verdict = pm_work::classify(&pm_work::PmWorkInput {
+            title: &c.title,
+            description: fields.description.as_deref(),
+            reporter: fields.reporter.as_deref(),
+            reporter_account_type: c.reporter_account_type.as_deref(),
+            human_transitioned: c.human_transitioned,
+        });
+        assert_eq!(
+            verdict.exclusion_reason,
+            pm_work::ExclusionReason::AutoGenerated
+        );
     }
 
     #[test]

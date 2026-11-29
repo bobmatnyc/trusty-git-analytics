@@ -54,6 +54,9 @@ pub struct PmWorkCandidate {
     pub title: String,
     /// `work_items.raw_json`, the preserved upstream payload.
     pub raw_json: Option<String>,
+    /// `work_items.reporter_account_type` (migration v43); NULL reads as
+    /// `None`.
+    pub reporter_account_type: Option<String>,
     /// Whether some `fact_ticket_transitions` row for this ticket names a
     /// non-bot author.
     pub human_transitioned: bool,
@@ -95,7 +98,10 @@ pub fn load_candidates(conn: &Connection) -> Result<Vec<PmWorkCandidate>> {
     let human_moved = tickets_with_a_human_transition(conn)?;
 
     let mut stmt = conn
-        .prepare("SELECT id, source, title, raw_json FROM work_items ORDER BY source, id")
+        .prepare(
+            "SELECT id, source, title, raw_json, reporter_account_type \
+             FROM work_items ORDER BY source, id",
+        )
         .map_err(TgaError::from)?;
     let rows = stmt
         .query_map([], |row| {
@@ -104,13 +110,14 @@ pub fn load_candidates(conn: &Connection) -> Result<Vec<PmWorkCandidate>> {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })
         .map_err(TgaError::from)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (id, source, title, raw_json) = row.map_err(TgaError::from)?;
+        let (id, source, title, raw_json, reporter_account_type) = row.map_err(TgaError::from)?;
         // #3916: scope the lookup by source — a bare ticket-key match let a
         // JIRA ticket's human transition decide a same-keyed Linear ticket.
         let human_transitioned = source == TRANSITIONS_SOURCE && human_moved.contains(&id);
@@ -119,6 +126,7 @@ pub fn load_candidates(conn: &Connection) -> Result<Vec<PmWorkCandidate>> {
             source,
             title,
             raw_json,
+            reporter_account_type,
             human_transitioned,
         });
     }

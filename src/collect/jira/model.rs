@@ -363,8 +363,8 @@ pub(crate) struct ChangelogApiFields {
     /// Description body: a string (Server) or Atlassian Document Format.
     #[serde(default)]
     pub(crate) description: Option<Value>,
-    /// Reporter. Only `accountId` is read; display name and email are
-    /// never deserialized (owner ruling D3k).
+    /// Reporter. Only `accountId` and `accountType` are read; display name
+    /// and email are never deserialized (owner rulings D3k, D3t).
     #[serde(default)]
     pub(crate) reporter: Option<ApiAccountRef>,
     /// Every other field the server returned. Only the story-point IDs are
@@ -386,11 +386,15 @@ pub(crate) struct ApiIssueRef {
     pub(crate) key: String,
 }
 
-/// A JIRA user, reduced to its opaque account id.
+/// A JIRA user, reduced to its opaque account id and account type.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ApiAccountRef {
     #[serde(rename = "accountId", default)]
     pub(crate) account_id: Option<String>,
+    // D3t: `atlassian` (person), `app` (bot or integration) or `customer`
+    // (service-desk customer); lets the bot filter see app reporters.
+    #[serde(rename = "accountType", default)]
+    pub(crate) account_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

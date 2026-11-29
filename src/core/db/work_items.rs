@@ -129,6 +129,57 @@ pub fn upsert_work_item_keeping_payload(conn: &Connection, item: &WorkItemRow) -
     Ok(())
 }
 
+/// Record the reporter account type of an existing work item.
+///
+/// Why: owner ruling D3t. The pm-work bot filter reads the JIRA reporter's
+/// `accountType` (`app` is a bot); a re-sync whose payload omits it must not
+/// erase a value an earlier sync stored, matching the collect path's
+/// no-overwrite rule (D1f).
+/// What: `UPDATE work_items SET reporter_account_type =
+/// COALESCE(?, reporter_account_type)` for `(id, source)`. A `None` keeps the
+/// stored value; a `Some` replaces it. A missing row is left absent.
+/// Test: `account_type_is_kept_when_a_later_write_has_none`.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] if the update fails.
+pub fn set_reporter_account_type(
+    conn: &Connection,
+    id: &str,
+    source: &str,
+    account_type: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE work_items \
+         SET reporter_account_type = COALESCE(?3, reporter_account_type) \
+         WHERE id = ?1 AND source = ?2",
+        params![id, source, account_type],
+    )
+    .map_err(TgaError::from)?;
+    Ok(())
+}
+
+/// The stored reporter account type of `(id, source)`; `None` when the row
+/// is absent or holds NULL.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] if the query fails.
+pub fn get_reporter_account_type(
+    conn: &Connection,
+    id: &str,
+    source: &str,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT reporter_account_type FROM work_items WHERE id = ?1 AND source = ?2",
+        params![id, source],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(TgaError::from)
+}
+
 /// Link a commit to a work item in `commit_work_items`.
 ///
 /// Uses `INSERT OR IGNORE` so duplicate links are silently dropped — the
@@ -353,6 +404,39 @@ mod tests {
         assert_eq!(
             raw(&db).as_deref(),
             Some(r#"{"key":"TST-1","fields":{"created":"b"}}"#)
+        );
+    }
+
+    /// D3t: a `Some` sets or replaces the stored account type; a `None` never
+    /// erases it, and neither does the collect path's in-place upsert.
+    #[test]
+    fn account_type_is_kept_when_a_later_write_has_none() {
+        let db = Database::open_in_memory().expect("open in-memory");
+        let conn = db.connection();
+        let mut item = sample("TST-1");
+        item.source = "jira".into();
+        upsert_work_item_keeping_payload(conn, &item).expect("insert");
+        assert_eq!(
+            get_reporter_account_type(conn, "TST-1", "jira").expect("get"),
+            None
+        );
+
+        set_reporter_account_type(conn, "TST-1", "jira", Some("app")).expect("set");
+        set_reporter_account_type(conn, "TST-1", "jira", None).expect("none");
+        upsert_work_item_keeping_payload(conn, &item).expect("collect");
+        assert_eq!(
+            get_reporter_account_type(conn, "TST-1", "jira")
+                .expect("get")
+                .as_deref(),
+            Some("app")
+        );
+
+        set_reporter_account_type(conn, "TST-1", "jira", Some("atlassian")).expect("update");
+        assert_eq!(
+            get_reporter_account_type(conn, "TST-1", "jira")
+                .expect("get")
+                .as_deref(),
+            Some("atlassian")
         );
     }
 

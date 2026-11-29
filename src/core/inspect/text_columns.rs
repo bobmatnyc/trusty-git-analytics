@@ -388,6 +388,8 @@ pub const CONSTRAINED: &[&str] = &[
     "work_items.project",
     "work_items.url",
     "work_items.fetched_at",
+    // D3t: JIRA's enumerated `accountType` (`atlassian`, `app`, `customer`).
+    "work_items.reporter_account_type",
     // #190 step 3: the provider's stable item id (a Linear issue UUID).
     "work_items.stable_id",
     // #272 (migration v41): Linear attachment ids and links, and the

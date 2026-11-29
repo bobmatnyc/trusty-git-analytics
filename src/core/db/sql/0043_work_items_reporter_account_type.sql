@@ -1,0 +1,19 @@
+-- Migration v43: reporter account type on work_items (owner ruling D3t).
+--
+-- `tga jira sync` stores the reporter of each JIRA ticket as its opaque
+-- account id inside `raw_json` (ruling D3k). An account id carries no bot
+-- marker, so the pm-work bot filter cannot tell an automation reporter from
+-- a person. JIRA's user object also carries `accountType`: `atlassian` (a
+-- person), `app` (a bot or integration) or `customer` (a service-desk
+-- customer). This column stores that value verbatim.
+--
+-- Design decisions:
+--   * NULL means the payload carried no account type. It is never guessed,
+--     and the bot filter falls back to name patterns for it.
+--   * A later write that has no account type keeps the stored value
+--     (`set_reporter_account_type` uses COALESCE), the same rule the collect
+--     path applies to the synced payload and project.
+--   * Only JIRA rows set it today; other sources leave it NULL.
+--
+-- Additive only: no existing column is modified and no data is removed.
+ALTER TABLE work_items ADD COLUMN reporter_account_type TEXT;
