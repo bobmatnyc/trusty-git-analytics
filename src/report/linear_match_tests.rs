@@ -286,16 +286,13 @@ fn email_shaped_detects_addresses_but_not_names() {
         "someone@example.com",
         " a.b@x.org ",
         "Ghost <ghost@example.net>",
+        // #280: single-label domains are addresses too.
+        "x@localhost",
+        "jdoe@corp",
     ] {
         assert!(contains_email(s), "{s}");
     }
-    for s in [
-        "Ada Lovelace",
-        "Team @ Org",
-        "ada-gh",
-        "@handle",
-        "x@localhost",
-    ] {
+    for s in ["Ada Lovelace", "Team @ Org", "ada-gh", "@handle", "a@b@c"] {
         assert!(!contains_email(s), "{s}");
     }
 }

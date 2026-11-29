@@ -216,15 +216,14 @@ fn shown_names(names: Vec<String>) -> Vec<String> {
 }
 
 /// Whether any whitespace-separated token of `s` is an email address:
-/// `local@domain` with a non-empty local part and a dotted domain, after
-/// stripping the `<>()"',;` an address is often wrapped in.
+/// `local@domain` with a non-empty local part, a non-empty domain and no
+/// second `@`, after stripping the `<>()"',;` an address is often wrapped in.
+// #280: a single-label domain (`jdoe@corp`) is an address too.
 fn contains_email(s: &str) -> bool {
     s.split_whitespace().any(|token| {
         let t = token.trim_matches(|c: char| "<>()\"',;".contains(c));
         t.split_once('@').is_some_and(|(local, domain)| {
-            !local.is_empty()
-                && !domain.contains('@')
-                && domain.split('.').filter(|p| !p.is_empty()).count() >= 2
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
         })
     })
 }
