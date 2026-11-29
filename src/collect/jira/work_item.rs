@@ -13,10 +13,10 @@
 //! `raw_json` is `{key, fields: {...}}`, the shape both payload extractors
 //! read (`core::pm_effort::extract`, `core::pm_work::extract`).
 //!
-//! `raw_json` is built from an allowlist, never by copying the response, so
-//! no person field (reporter, assignee, creator, display names, emails,
-//! account ids) and no description text can reach it even when the server
-//! returns more than was asked for.
+//! `raw_json` is built from an allowlist, never by copying the response.
+//! Owner ruling D3k: it stores the description as plain text and the
+//! reporter as its opaque account id only. No display name, email,
+//! assignee or creator reaches it, even when the server returns them.
 //!
 //! Test: `tests` below; the sync-level tests live in
 //! `commands::jira::tests::work_items_e2e`.
@@ -35,16 +35,25 @@ pub const WORK_ITEM_SOURCE: &str = "jira";
 /// Ticket fields requested for `work_items`, on top of the `project` and
 /// `updated` fields the changelog walk already needs. The story-point
 /// custom-field IDs are appended by [`search_fields`].
-const WORK_ITEM_FIELDS: &[&str] = &["summary", "issuetype", "status", "created", "parent"];
+const WORK_ITEM_FIELDS: &[&str] = &[
+    "summary",
+    "issuetype",
+    "status",
+    "created",
+    "parent",
+    "description",
+    "reporter",
+];
 
 /// The explicit `fields` list for the sync's `search/jql` request.
 ///
 /// Why: an explicit list keeps the response, and so the stored payload,
-/// to what the scorer reads. `*all` would return every person field.
+/// to what the scorer reads. `*all` would return assignee, creator and
+/// every other person field.
 /// What: `project`, `updated`, then [`WORK_ITEM_FIELDS`], then the
 /// story-point custom-field IDs the effort extractor knows
 /// ([`STORY_POINT_FIELD_IDS`]). JIRA ignores an ID the instance lacks.
-/// Test: `search_fields_is_an_explicit_list_without_person_fields`.
+/// Test: `search_fields_is_an_explicit_list_with_no_assignee_or_creator`.
 #[must_use]
 pub fn search_fields() -> Vec<String> {
     ["project", "updated"]
@@ -69,6 +78,11 @@ pub struct JiraWorkItemFields {
     pub created: Option<String>,
     /// `fields.parent.key`.
     pub parent_key: Option<String>,
+    /// `fields.description` flattened to plain text, without ADF mention
+    /// nodes (they carry a display name). `None` when absent or empty.
+    pub description: Option<String>,
+    /// `fields.reporter.accountId`, the opaque account id only.
+    pub reporter_account_id: Option<String>,
     /// Story-point values keyed by custom-field ID. Only IDs in
     /// [`STORY_POINT_FIELD_IDS`] with a number or string value.
     pub story_points: BTreeMap<String, Value>,
@@ -91,8 +105,43 @@ impl JiraWorkItemFields {
             issue_type: fields.issue_type.take().map(|t| t.name),
             created: fields.created.take(),
             parent_key: fields.parent.take().map(|p| p.key),
+            description: fields
+                .description
+                .take()
+                .map(without_mentions)
+                .as_ref()
+                .and_then(crate::core::pm_work::extract::description_text)
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty()),
+            reporter_account_id: fields
+                .reporter
+                .take()
+                .and_then(|r| r.account_id)
+                .filter(|id| !id.trim().is_empty()),
             story_points,
         }
+    }
+}
+
+/// `value` with every ADF `mention` node removed.
+///
+/// A mention node keeps the mentioned user's display name in `attrs.text`,
+/// which the ADF flattener would otherwise copy into the description.
+fn without_mentions(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|n| n.get("type").and_then(Value::as_str) != Some("mention"))
+                .map(without_mentions)
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, without_mentions(v)))
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -101,10 +150,12 @@ impl JiraWorkItemFields {
 /// Why: the shape matches what `JiraClient` search responses look like, so
 /// the extractors read it with no JIRA-sync special case.
 /// What: `issuetype` and `status` as `{name}`, `created` verbatim, `parent`
-/// as `{key}`, and each story-point ID with its value. An absent field is
-/// left out rather than written as null.
+/// as `{key}`, `description` as a plain-text string, `reporter` as the bare
+/// account-id string (the form `pm_work::extract` reads as the reporter and
+/// so as `pm_name`), and each story-point ID with its value. An absent field
+/// is left out rather than written as null.
 /// Test: `raw_json_round_trips_through_both_extractors`,
-/// `raw_json_carries_no_person_or_description_field`.
+/// `raw_json_stores_only_the_reporter_account_id`.
 #[must_use]
 pub fn raw_json(key: &str, f: &JiraWorkItemFields) -> Value {
     let mut fields = Map::new();
@@ -119,6 +170,12 @@ pub fn raw_json(key: &str, f: &JiraWorkItemFields) -> Value {
     }
     if let Some(p) = &f.parent_key {
         fields.insert("parent".into(), json!({ "key": p }));
+    }
+    if let Some(d) = &f.description {
+        fields.insert("description".into(), json!(d));
+    }
+    if let Some(id) = &f.reporter_account_id {
+        fields.insert("reporter".into(), json!(id));
     }
     for (id, value) in &f.story_points {
         fields.insert(id.clone(), value.clone());
@@ -172,8 +229,12 @@ pub(crate) mod tests {
     use crate::collect::jira::model::ChangelogApiIssue;
     use crate::core::{pm_effort, pm_work};
 
-    /// One search result as JIRA returns it, including person and
-    /// description fields the sync never asks for. Synthetic data only.
+    /// Synthetic reporter account id carried by every fixture.
+    pub(crate) const REPORTER_ID: &str = "000000:test-pm-1";
+
+    /// One search result as JIRA returns it: a full reporter object, an
+    /// assignee and a creator the sync must not store, and an ADF
+    /// description with a mention node. Synthetic data only.
     pub(crate) fn api_issue(key: &str, parent: Option<&str>, points: Option<f64>) -> Value {
         let mut fields = json!({
             "project": {"key": "TST"},
@@ -183,10 +244,18 @@ pub(crate) mod tests {
             "status": {"name": "In Progress", "id": "3"},
             "created": "2026-01-15T09:30:00.000+0000",
             "reporter": {"displayName": "Pat Example", "emailAddress": "pat@example.com",
-                         "accountId": "acct-1"},
-            "assignee": {"displayName": "Sam Example", "accountId": "acct-2"},
-            "creator": {"displayName": "Pat Example"},
-            "description": "Free text that must not be stored.",
+                         "accountId": REPORTER_ID, "accountType": "atlassian"},
+            "assignee": {"displayName": "Sam Example", "accountId": "000000:test-dev-2"},
+            "creator": {"displayName": "Pat Example", "accountId": REPORTER_ID},
+            "description": {"type": "doc", "version": 1, "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "Import the staging tenant data nightly"},
+                    {"type": "mention", "attrs": {"id": "000000:test-dev-2",
+                                                  "text": "@Sam Example"}},
+                    {"type": "text", "text": "and report failures",
+                     "marks": [{"type": "link", "attrs": {"href": "mailto:ops@example.com"}}]}
+                ]}
+            ]},
             "customfield_99999": "unrelated"
         });
         if let Some(p) = parent {
@@ -205,8 +274,21 @@ pub(crate) mod tests {
         ChangelogIssue::from_api(api)
     }
 
-    /// [`api_issue`] with `title`, `issue_type`, `created` and `n` status
-    /// transitions embedded as its changelog.
+    /// `issue` with a plain-text description.
+    pub(crate) fn with_description(mut issue: Value, text: &str) -> Value {
+        issue["fields"]["description"] = json!(text);
+        issue
+    }
+
+    /// `issue` reported by account `id`.
+    pub(crate) fn with_reporter(mut issue: Value, id: &str) -> Value {
+        issue["fields"]["reporter"] = json!({"accountId": id});
+        issue
+    }
+
+    /// [`api_issue`] with `title`, `issue_type`, `created`, `n` status
+    /// transitions embedded as its changelog, and NO description (add one
+    /// with [`with_description`]); the reporter is [`REPORTER_ID`].
     pub(crate) fn synced_issue(
         key: &str,
         title: &str,
@@ -220,6 +302,9 @@ pub(crate) mod tests {
         v["fields"]["summary"] = json!(title);
         v["fields"]["issuetype"] = json!({"name": issue_type});
         v["fields"]["created"] = json!(created);
+        if let Some(f) = v["fields"].as_object_mut() {
+            f.remove("description");
+        }
         let histories: Vec<Value> = (0..transitions)
             .map(|i| {
                 json!({
@@ -330,7 +415,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn search_fields_is_an_explicit_list_without_person_fields() {
+    fn search_fields_is_an_explicit_list_with_no_assignee_or_creator() {
         let fields = search_fields();
         for wanted in [
             "project",
@@ -340,20 +425,15 @@ pub(crate) mod tests {
             "status",
             "created",
             "parent",
+            "description",
+            "reporter",
         ] {
             assert!(fields.iter().any(|f| f == wanted), "missing {wanted}");
         }
         for id in STORY_POINT_FIELD_IDS {
             assert!(fields.iter().any(|f| f == id), "missing {id}");
         }
-        for banned in [
-            "*all",
-            "*navigable",
-            "reporter",
-            "assignee",
-            "creator",
-            "description",
-        ] {
+        for banned in ["*all", "*navigable", "assignee", "creator", "watches"] {
             assert!(!fields.iter().any(|f| f == banned), "requested {banned}");
         }
     }
@@ -373,33 +453,47 @@ pub(crate) mod tests {
             work.created.map(|c| c.to_rfc3339()).as_deref(),
             Some("2026-01-15T09:30:00+00:00")
         );
+        assert_eq!(work.reporter.as_deref(), Some(REPORTER_ID));
+        assert_eq!(
+            work.description.as_deref(),
+            Some("Import the staging tenant data nightly and report failures")
+        );
         assert_eq!(row.item_type, "Story");
         assert_eq!(row.status, "In Progress");
         assert_eq!(row.title, "Build the importer for the staging tenant");
     }
 
+    /// D3k: the reporter is stored as its bare account id, the description
+    /// as plain text; no display name, email, assignee, creator, mention or
+    /// link target reaches `raw_json`.
     #[test]
-    fn raw_json_carries_no_person_or_description_field() {
+    fn raw_json_stores_only_the_reporter_account_id() {
         let issue = changelog_issue(api_issue("TST-2", Some("TST-1"), Some(5.0)));
         let raw = work_item_row(&issue).raw_json.expect("raw_json");
-        let banned = [
-            "reporter",
+        let tree: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(tree["fields"]["reporter"], json!(REPORTER_ID));
+        assert!(tree["fields"]["description"].is_string());
+
+        let mut keys = Vec::new();
+        collect_keys(&tree, &mut keys);
+        for b in [
             "assignee",
             "creator",
             "displayName",
             "emailAddress",
             "accountId",
-            "description",
+            "accountType",
             "summary",
-        ];
-        let tree: Value = serde_json::from_str(&raw).expect("json");
-        let mut keys = Vec::new();
-        collect_keys(&tree, &mut keys);
-        for b in banned {
+            "attrs",
+        ] {
             assert!(!keys.iter().any(|k| k == b), "{b} leaked into {raw}");
         }
         assert!(!raw.contains("example.com"), "an email leaked into {raw}");
         assert!(!raw.contains("Example"), "a name leaked into {raw}");
+        assert!(
+            !raw.contains("test-dev-2"),
+            "the assignee leaked into {raw}"
+        );
         assert!(!raw.contains("customfield_99999"), "unlisted field leaked");
     }
 

@@ -360,6 +360,13 @@ pub(crate) struct ChangelogApiFields {
     pub(crate) created: Option<String>,
     #[serde(default)]
     pub(crate) parent: Option<ApiIssueRef>,
+    /// Description body: a string (Server) or Atlassian Document Format.
+    #[serde(default)]
+    pub(crate) description: Option<Value>,
+    /// Reporter. Only `accountId` is read; display name and email are
+    /// never deserialized (owner ruling D3k).
+    #[serde(default)]
+    pub(crate) reporter: Option<ApiAccountRef>,
     /// Every other field the server returned. Only the story-point IDs are
     /// ever read out of it; see [`JiraWorkItemFields::from_api`].
     #[serde(flatten)]
@@ -377,6 +384,13 @@ pub(crate) struct ApiNamed {
 #[derive(Debug, Deserialize)]
 pub(crate) struct ApiIssueRef {
     pub(crate) key: String,
+}
+
+/// A JIRA user, reduced to its opaque account id.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApiAccountRef {
+    #[serde(rename = "accountId", default)]
+    pub(crate) account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

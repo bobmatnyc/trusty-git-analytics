@@ -290,39 +290,96 @@ mod deferred_epics_and_work_gate {
     }
 }
 
-/// Pins current behaviour while JIRA rows carry no description (pending an
-/// owner decision): a 5-word JIRA title has no body to rescue it, so it is
-/// excluded as TERSE_TITLE, with a NULL `pm_name`, and never scored.
-#[test]
-fn a_five_word_jira_title_is_excluded_as_terse_without_a_description() {
-    let mut db = Database::open_in_memory().expect("db");
-    store(
-        &db,
-        vec![(
+/// D3k: the sync stores the description and the reporter account id, so
+/// the work tier reads both for JIRA tickets.
+mod description_and_reporter {
+    use super::*;
+    use tga::collect::jira::work_item::tests::{with_description, with_reporter, REPORTER_ID};
+
+    const FIVE_WORDS: &str = "Build the importer for staging";
+
+    /// `(exclusion_reason, pm_name)` of one JIRA `fact_pm_work` row.
+    fn verdict(db: &Database, id: &str) -> (String, Option<String>) {
+        db.connection()
+            .query_row(
+                "SELECT exclusion_reason, pm_name FROM fact_pm_work \
+                 WHERE work_item_id = ?1 AND work_item_source = 'jira'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("classified")
+    }
+
+    fn five_word_ticket(key: &str) -> Value {
+        synced_issue(key, FIVE_WORDS, "Story", OLD, None, Some(3.0), 2)
+    }
+
+    #[test]
+    fn a_five_word_jira_title_with_a_description_is_meaningful() {
+        let mut db = Database::open_in_memory().expect("db");
+        let issue = with_description(five_word_ticket("TST-30"), "Load each tenant nightly.");
+        store(&db, vec![(issue, 1)]);
+        backfill(&mut db, scored_at());
+
+        assert_eq!(verdict(&db, "TST-30").0, "NONE");
+        assert_eq!(
+            effort(&db, "TST-30").expect("scored").status,
+            "SCORED",
+            "a meaningful ticket reaches the effort tier"
+        );
+    }
+
+    #[test]
+    fn a_five_word_jira_title_without_a_description_is_still_terse() {
+        let mut db = Database::open_in_memory().expect("db");
+        store(&db, vec![(five_word_ticket("TST-31"), 1)]);
+        backfill(&mut db, scored_at());
+
+        assert_eq!(verdict(&db, "TST-31").0, "TERSE_TITLE");
+        assert_eq!(effort(&db, "TST-31"), None);
+    }
+
+    /// Bot detection keys on the stored reporter, which for JIRA is the
+    /// account id: an automation account id is excluded before scoring.
+    #[test]
+    fn a_jira_ticket_from_an_automation_account_is_excluded() {
+        let mut db = Database::open_in_memory().expect("db");
+        let issue = with_reporter(
             synced_issue(
-                "TST-30",
-                "Build the importer for staging",
-                "Story",
+                "TST-32",
+                "Rotate the staging tenant credentials on schedule",
+                "Task",
                 OLD,
                 None,
-                Some(3.0),
-                2,
+                None,
+                0,
             ),
-            1,
-        )],
-    );
-    backfill(&mut db, scored_at());
+            "000000:automation-bot",
+        );
+        store(&db, vec![(issue, 0)]);
+        backfill(&mut db, scored_at());
 
-    let (reason, pm_name): (String, Option<String>) = db
-        .connection()
-        .query_row(
-            "SELECT exclusion_reason, pm_name FROM fact_pm_work \
-             WHERE work_item_id = 'TST-30' AND work_item_source = 'jira'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .expect("classified");
-    assert_eq!(reason, "TERSE_TITLE");
-    assert_eq!(pm_name, None);
-    assert_eq!(effort(&db, "TST-30"), None);
+        assert_eq!(verdict(&db, "TST-32").0, "AUTO_GENERATED");
+        assert_eq!(effort(&db, "TST-32"), None);
+    }
+
+    #[test]
+    fn pm_name_is_the_reporter_account_id() {
+        let mut db = Database::open_in_memory().expect("db");
+        let issue = with_description(five_word_ticket("TST-33"), "Load each tenant nightly.");
+        store(&db, vec![(issue, 0)]);
+        backfill(&mut db, scored_at());
+
+        assert_eq!(verdict(&db, "TST-33").1.as_deref(), Some(REPORTER_ID));
+        let effort_pm: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT pm_name FROM fact_pm_effort \
+                 WHERE work_item_id = 'TST-33' AND work_item_source = 'jira'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("effort row");
+        assert_eq!(effort_pm.as_deref(), Some(REPORTER_ID));
+    }
 }

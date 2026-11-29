@@ -1126,14 +1126,14 @@ mod work_items_e2e {
         assert_eq!(row.item_type, "Story");
         assert_eq!(row.project.as_deref(), Some("TST"));
         let raw = row.raw_json.expect("raw_json");
+        // D3k: the reporter as its account id only; no other person detail.
+        assert!(raw.contains(r#""reporter":"000000:test-pm-1""#), "{raw}");
         for banned in [
-            "reporter",
             "assignee",
             "creator",
             "displayName",
             "emailAddress",
             "accountId",
-            "description",
             "example.com",
         ] {
             assert!(!raw.contains(banned), "{banned} reached raw_json: {raw}");
@@ -1186,8 +1186,10 @@ mod work_items_e2e {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert!(fields.contains(&"parent") && fields.contains(&"customfield_10016"));
-        for banned in ["*all", "*navigable", "reporter", "assignee", "description"] {
+        for wanted in ["parent", "customfield_10016", "description", "reporter"] {
+            assert!(fields.contains(&wanted), "missing {wanted}: {fields:?}");
+        }
+        for banned in ["*all", "*navigable", "assignee", "creator"] {
             assert!(!fields.contains(&banned), "requested {banned}: {fields:?}");
         }
     }
