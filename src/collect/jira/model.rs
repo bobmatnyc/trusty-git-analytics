@@ -17,6 +17,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
+pub use super::work_item::JiraWorkItemFields;
+
 /// One parsed status transition from a JIRA changelog history entry
 /// (issue #3966).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,10 +106,13 @@ pub struct ChangelogIssue {
     /// `None` means the embedded copy is complete, or that completeness could
     /// not be determined — never that it was checked and repaired.
     pub truncated_history_total: Option<u64>,
+    /// The ticket fields `tga jira sync` projects into `work_items`, read
+    /// off the same search response. See [`super::work_item`].
+    pub work_item: JiraWorkItemFields,
 }
 
 impl ChangelogIssue {
-    pub(crate) fn from_api(api: ChangelogApiIssue) -> Self {
+    pub(crate) fn from_api(mut api: ChangelogApiIssue) -> Self {
         // Taken FIRST, while `api` is still whole: both the verdict and the
         // count it carries are read off fields consumed further down.
         let truncated_history_total = if embedded_changelog_is_truncated(&api) {
@@ -115,6 +120,7 @@ impl ChangelogIssue {
         } else {
             None
         };
+        let work_item = JiraWorkItemFields::from_api(&mut api.fields);
         let project_key = api
             .fields
             .project
@@ -131,6 +137,7 @@ impl ChangelogIssue {
             updated,
             transitions,
             truncated_history_total,
+            work_item,
         }
     }
 }
@@ -342,6 +349,34 @@ pub(crate) struct ChangelogApiFields {
     pub(crate) project: Option<ApiProjectRef>,
     #[serde(default)]
     pub(crate) updated: Option<String>,
+    /// Ticket title; becomes `work_items.title`, never `raw_json`.
+    #[serde(default)]
+    pub(crate) summary: Option<String>,
+    #[serde(default)]
+    pub(crate) status: Option<ApiNamed>,
+    #[serde(rename = "issuetype", default)]
+    pub(crate) issue_type: Option<ApiNamed>,
+    #[serde(default)]
+    pub(crate) created: Option<String>,
+    #[serde(default)]
+    pub(crate) parent: Option<ApiIssueRef>,
+    /// Every other field the server returned. Only the story-point IDs are
+    /// ever read out of it; see [`JiraWorkItemFields::from_api`].
+    #[serde(flatten)]
+    pub(crate) extra: serde_json::Map<String, Value>,
+}
+
+/// A JIRA object identified by its `name` (status, issue type).
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApiNamed {
+    pub(crate) name: String,
+}
+
+/// A reference to another issue (`fields.parent`). Only `key` is read; the
+/// nested `fields` JIRA embeds are dropped.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ApiIssueRef {
+    pub(crate) key: String,
 }
 
 #[derive(Debug, Deserialize)]

@@ -479,8 +479,8 @@ impl JiraClient {
     /// `/changelog` call for the common case.
     ///
     /// What: `POST /rest/api/3/search/jql` with
-    /// `{ jql, maxResults, nextPageToken, fields: ["project", "updated"],
-    /// expand: "changelog" }`, looping until `max_results` issues are
+    /// `{ jql, maxResults, nextPageToken, fields, expand: "changelog" }`
+    /// (`fields` from [`super::work_item::search_fields`]), looping until `max_results` issues are
     /// collected or the server returns no continuation token. Atlassian
     /// removed `/rest/api/3/search` (HTTP 410, CHANGE-2046, #6812); its
     /// replacement takes `expand` as a comma-delimited string rather than an
@@ -532,7 +532,9 @@ impl JiraClient {
         max_results: usize,
     ) -> Result<ChangelogWalk> {
         let url = format!("{}/rest/api/3/search/jql", self.base_url);
-        let fields = vec!["project".to_string(), "updated".to_string()];
+        // Explicit list, never `*all`: the `work_items` projection must not
+        // receive person fields (see `super::work_item`).
+        let fields = super::work_item::search_fields();
         // Every JQL bound this walk emits — the initial scope and every
         // re-anchor — must be rendered in the account's zone, or the window
         // silently lands hours from the instant it encodes. See `jql_time`.

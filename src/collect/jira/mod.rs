@@ -9,6 +9,7 @@ pub mod model;
 pub mod paging;
 pub mod retry;
 pub mod sync;
+pub mod work_item;
 
 pub use client::{JiraClient, JiraIssue};
 pub use model::{ChangelogIssue, ChangelogWalk, JiraComment, JiraTransition};

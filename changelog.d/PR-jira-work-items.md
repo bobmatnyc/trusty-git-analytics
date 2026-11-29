@@ -1,0 +1,2 @@
+Added
+- `tga jira sync` now upserts one `work_items` row (source `jira`) for every ticket it syncs, so `tga backfill pm-work` and `tga backfill pm-effort` score JIRA tickets, not only commit-referenced ones. The search requests an explicit field list (summary, issue type, status, created, parent and the known story-point fields); `raw_json` holds `{key, fields}` with issue type, status, created, parent key and story points only, and no person field or description. A re-run adds no rows; `--dry-run` writes none.

@@ -1,0 +1,378 @@
+//! Project a `tga jira sync` ticket into one `work_items` row.
+//!
+//! Why: the PM effort scorer (`tga backfill pm-effort`) and its gate
+//! (`tga backfill pm-work`) read JIRA tickets from `work_items`. Before this
+//! module, JIRA rows reached that table only through `tga collect`, and only
+//! for tickets a commit message named, with a payload too thin to carry story
+//! points, the parent link or the creation date. `tga jira sync` already
+//! reads every ticket in scope, so it writes the row in the same run.
+//!
+//! What: [`search_fields`] is the explicit field list the sync asks JIRA
+//! for. [`JiraWorkItemFields`] holds what the search returned for those
+//! fields, and [`work_item_row`] turns it into a [`WorkItemRow`] whose
+//! `raw_json` is `{key, fields: {...}}`, the shape both payload extractors
+//! read (`core::pm_effort::extract`, `core::pm_work::extract`).
+//!
+//! `raw_json` is built from an allowlist, never by copying the response, so
+//! no person field (reporter, assignee, creator, display names, emails,
+//! account ids) and no description text can reach it even when the server
+//! returns more than was asked for.
+//!
+//! Test: `tests` below; the sync-level tests live in
+//! `commands::jira::tests::work_items_e2e`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use crate::collect::jira::model::{ChangelogApiFields, ChangelogIssue};
+use crate::core::db::work_items::WorkItemRow;
+use crate::core::pm_effort::thresholds::STORY_POINT_FIELD_IDS;
+
+/// `work_items.source` for every row this module builds.
+pub const WORK_ITEM_SOURCE: &str = "jira";
+
+/// Ticket fields requested for `work_items`, on top of the `project` and
+/// `updated` fields the changelog walk already needs. The story-point
+/// custom-field IDs are appended by [`search_fields`].
+const WORK_ITEM_FIELDS: &[&str] = &["summary", "issuetype", "status", "created", "parent"];
+
+/// The explicit `fields` list for the sync's `search/jql` request.
+///
+/// Why: an explicit list keeps the response, and so the stored payload,
+/// to what the scorer reads. `*all` would return every person field.
+/// What: `project`, `updated`, then [`WORK_ITEM_FIELDS`], then the
+/// story-point custom-field IDs the effort extractor knows
+/// ([`STORY_POINT_FIELD_IDS`]). JIRA ignores an ID the instance lacks.
+/// Test: `search_fields_is_an_explicit_list_without_person_fields`.
+#[must_use]
+pub fn search_fields() -> Vec<String> {
+    ["project", "updated"]
+        .iter()
+        .chain(WORK_ITEM_FIELDS)
+        .chain(STORY_POINT_FIELD_IDS)
+        .map(|f| (*f).to_string())
+        .collect()
+}
+
+/// What one search result carried for the `work_items` projection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JiraWorkItemFields {
+    /// `fields.summary`, stored as `work_items.title`.
+    pub summary: Option<String>,
+    /// `fields.status.name`.
+    pub status: Option<String>,
+    /// `fields.issuetype.name`.
+    pub issue_type: Option<String>,
+    /// `fields.created`, verbatim as JIRA sent it.
+    pub created: Option<String>,
+    /// `fields.parent.key`.
+    pub parent_key: Option<String>,
+    /// Story-point values keyed by custom-field ID. Only IDs in
+    /// [`STORY_POINT_FIELD_IDS`] with a number or string value.
+    pub story_points: BTreeMap<String, Value>,
+}
+
+impl JiraWorkItemFields {
+    /// Take the projection fields out of one wire-form `fields` object.
+    pub(crate) fn from_api(fields: &mut ChangelogApiFields) -> Self {
+        let story_points = STORY_POINT_FIELD_IDS
+            .iter()
+            .filter_map(|id| {
+                let value = fields.extra.remove(*id)?;
+                matches!(value, Value::Number(_) | Value::String(_))
+                    .then(|| ((*id).to_string(), value))
+            })
+            .collect();
+        Self {
+            summary: fields.summary.take(),
+            status: fields.status.take().map(|s| s.name),
+            issue_type: fields.issue_type.take().map(|t| t.name),
+            created: fields.created.take(),
+            parent_key: fields.parent.take().map(|p| p.key),
+            story_points,
+        }
+    }
+}
+
+/// The `raw_json` payload for one ticket: `{key, fields: {...}}`.
+///
+/// Why: the shape matches what `JiraClient` search responses look like, so
+/// the extractors read it with no JIRA-sync special case.
+/// What: `issuetype` and `status` as `{name}`, `created` verbatim, `parent`
+/// as `{key}`, and each story-point ID with its value. An absent field is
+/// left out rather than written as null.
+/// Test: `raw_json_round_trips_through_both_extractors`,
+/// `raw_json_carries_no_person_or_description_field`.
+#[must_use]
+pub fn raw_json(key: &str, f: &JiraWorkItemFields) -> Value {
+    let mut fields = Map::new();
+    if let Some(t) = &f.issue_type {
+        fields.insert("issuetype".into(), json!({ "name": t }));
+    }
+    if let Some(s) = &f.status {
+        fields.insert("status".into(), json!({ "name": s }));
+    }
+    if let Some(c) = &f.created {
+        fields.insert("created".into(), json!(c));
+    }
+    if let Some(p) = &f.parent_key {
+        fields.insert("parent".into(), json!({ "key": p }));
+    }
+    for (id, value) in &f.story_points {
+        fields.insert(id.clone(), value.clone());
+    }
+    json!({ "key": key, "fields": fields })
+}
+
+/// The `work_items` row `tga jira sync` upserts for one ticket.
+///
+/// Keyed `(key, "jira")`, the same key `tga collect` writes for a
+/// commit-referenced ticket, so the two paths refresh one row and never
+/// duplicate it. `project` is the ticket's project key; `tags` and `url`
+/// stay NULL as on the collect path.
+/// Test: `work_item_row_uses_the_collect_path_key`.
+#[must_use]
+pub fn work_item_row(issue: &ChangelogIssue) -> WorkItemRow {
+    let f = &issue.work_item;
+    WorkItemRow {
+        id: issue.key.clone(),
+        source: WORK_ITEM_SOURCE.to_string(),
+        title: f.summary.clone().unwrap_or_default(),
+        status: f.status.clone().unwrap_or_default(),
+        item_type: f.issue_type.clone().unwrap_or_default(),
+        tags: None,
+        project: Some(issue.project_key.clone()),
+        url: None,
+        raw_json: Some(raw_json(&issue.key, f).to_string()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::collect::jira::model::ChangelogApiIssue;
+    use crate::core::{pm_effort, pm_work};
+
+    /// One search result as JIRA returns it, including person and
+    /// description fields the sync never asks for. Synthetic data only.
+    pub(crate) fn api_issue(key: &str, parent: Option<&str>, points: Option<f64>) -> Value {
+        let mut fields = json!({
+            "project": {"key": "TST"},
+            "updated": "2026-02-01T10:00:00.000+0000",
+            "summary": "Build the importer for the staging tenant",
+            "issuetype": {"name": "Story", "id": "10001"},
+            "status": {"name": "In Progress", "id": "3"},
+            "created": "2026-01-15T09:30:00.000+0000",
+            "reporter": {"displayName": "Pat Example", "emailAddress": "pat@example.com",
+                         "accountId": "acct-1"},
+            "assignee": {"displayName": "Sam Example", "accountId": "acct-2"},
+            "creator": {"displayName": "Pat Example"},
+            "description": "Free text that must not be stored.",
+            "customfield_99999": "unrelated"
+        });
+        if let Some(p) = parent {
+            fields["parent"] = json!({"key": p, "id": "1", "fields": {
+                "summary": "Parent", "assignee": {"displayName": "Sam Example"}}});
+        }
+        if let Some(sp) = points {
+            fields["customfield_10016"] = json!(sp);
+        }
+        json!({"key": key, "fields": fields})
+    }
+
+    /// Parse [`api_issue`] the way the search walk does.
+    pub(crate) fn changelog_issue(value: Value) -> ChangelogIssue {
+        let api: ChangelogApiIssue = serde_json::from_value(value).expect("fixture parses");
+        ChangelogIssue::from_api(api)
+    }
+
+    /// [`api_issue`] with `title`, `issue_type`, `created` and `n` status
+    /// transitions embedded as its changelog.
+    pub(crate) fn synced_issue(
+        key: &str,
+        title: &str,
+        issue_type: &str,
+        created: &str,
+        parent: Option<&str>,
+        points: Option<f64>,
+        transitions: usize,
+    ) -> Value {
+        let mut v = api_issue(key, parent, points);
+        v["fields"]["summary"] = json!(title);
+        v["fields"]["issuetype"] = json!({"name": issue_type});
+        v["fields"]["created"] = json!(created);
+        let histories: Vec<Value> = (0..transitions)
+            .map(|i| {
+                json!({
+                    "author": {"displayName": "Sam Example"},
+                    "created": format!("2026-01-20T1{i}:00:00.000+0000"),
+                    "items": [{"field": "status", "fromString": format!("S{i}"),
+                               "toString": format!("S{}", i + 1)}]
+                })
+            })
+            .collect();
+        v["changelog"] = json!({"histories": histories, "total": transitions});
+        v
+    }
+
+    /// A mock JIRA serving `issues` from `search/jql` and `comments[key]`
+    /// comments per ticket (zero when absent).
+    pub(crate) async fn mock_jira(
+        issues: Vec<Value>,
+        comments: &[(&str, usize)],
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "issues": issues })))
+            .mount(&server)
+            .await;
+        for (key, n) in comments {
+            let list: Vec<Value> = (0..*n)
+                .map(|i| {
+                    json!({"id": format!("{key}-c{i}"), "author": {"displayName": "Sam Example"},
+                           "created": "2026-01-21T09:00:00.000+0000", "body": "ok"})
+                })
+                .collect();
+            Mock::given(method("GET"))
+                .and(path(format!("/rest/api/3/issue/{key}/comment")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"maxResults": 100, "comments": list})),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/rest/api/3/issue/[^/]+/comment$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"maxResults": 100, "comments": []})),
+            )
+            .with_priority(5)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A config pointing `tga jira sync` at `url` for project `TST`, with
+    /// the account timezone pinned so no `/myself` route is needed.
+    pub(crate) fn jira_config(url: &str) -> crate::core::config::Config {
+        crate::core::config::Config {
+            jira: Some(crate::core::config::JiraConfig {
+                url: Some(url.to_string()),
+                username: Some("sync@example.com".to_string()),
+                token: Some("test-token".to_string()),
+                project_key: Some("TST".to_string()),
+                timezone: Some("UTC".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn search_fields_is_an_explicit_list_without_person_fields() {
+        let fields = search_fields();
+        for wanted in [
+            "project",
+            "updated",
+            "summary",
+            "issuetype",
+            "status",
+            "created",
+            "parent",
+        ] {
+            assert!(fields.iter().any(|f| f == wanted), "missing {wanted}");
+        }
+        for id in STORY_POINT_FIELD_IDS {
+            assert!(fields.iter().any(|f| f == id), "missing {id}");
+        }
+        for banned in [
+            "*all",
+            "*navigable",
+            "reporter",
+            "assignee",
+            "creator",
+            "description",
+        ] {
+            assert!(!fields.iter().any(|f| f == banned), "requested {banned}");
+        }
+    }
+
+    #[test]
+    fn raw_json_round_trips_through_both_extractors() {
+        let issue = changelog_issue(api_issue("TST-2", Some("TST-1"), Some(5.0)));
+        let row = work_item_row(&issue);
+        let raw = row.raw_json.as_deref();
+
+        let effort = pm_effort::extract::extract_fields(raw);
+        assert_eq!(effort.story_points, Some(5.0));
+        assert_eq!(effort.parent_key.as_deref(), Some("TST-1"));
+
+        let work = pm_work::extract::extract_fields(raw);
+        assert_eq!(
+            work.created.map(|c| c.to_rfc3339()).as_deref(),
+            Some("2026-01-15T09:30:00+00:00")
+        );
+        assert_eq!(row.item_type, "Story");
+        assert_eq!(row.status, "In Progress");
+        assert_eq!(row.title, "Build the importer for the staging tenant");
+    }
+
+    #[test]
+    fn raw_json_carries_no_person_or_description_field() {
+        let issue = changelog_issue(api_issue("TST-2", Some("TST-1"), Some(5.0)));
+        let raw = work_item_row(&issue).raw_json.expect("raw_json");
+        let banned = [
+            "reporter",
+            "assignee",
+            "creator",
+            "displayName",
+            "emailAddress",
+            "accountId",
+            "description",
+            "summary",
+        ];
+        let tree: Value = serde_json::from_str(&raw).expect("json");
+        let mut keys = Vec::new();
+        collect_keys(&tree, &mut keys);
+        for b in banned {
+            assert!(!keys.iter().any(|k| k == b), "{b} leaked into {raw}");
+        }
+        assert!(!raw.contains("example.com"), "an email leaked into {raw}");
+        assert!(!raw.contains("Example"), "a name leaked into {raw}");
+        assert!(!raw.contains("customfield_99999"), "unlisted field leaked");
+    }
+
+    #[test]
+    fn work_item_row_uses_the_collect_path_key() {
+        let row = work_item_row(&changelog_issue(api_issue("TST-7", None, None)));
+        assert_eq!((row.id.as_str(), row.source.as_str()), ("TST-7", "jira"));
+        assert_eq!(row.project.as_deref(), Some("TST"));
+        assert_eq!(
+            pm_effort::extract::extract_fields(row.raw_json.as_deref()),
+            pm_effort::extract::EffortFields::default(),
+            "no parent and no story points means neither is invented"
+        );
+    }
+
+    fn collect_keys(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    out.push(k.clone());
+                    collect_keys(child, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|c| collect_keys(c, out)),
+            _ => {}
+        }
+    }
+}
