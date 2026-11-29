@@ -428,3 +428,116 @@ fn unparseable_payload_yields_no_fields() {
         assert_eq!(fields.parent_key, None, "{raw:?}");
     }
 }
+
+// --- JIRA tickets as `tga jira sync` stores them -----------------------------
+
+/// Scorer coverage for JIRA rows written by `tga jira sync`. Each payload
+/// goes through the sync's own `work_items` projection, so these tests read
+/// exactly what the sync stores.
+mod jira_synced {
+    use super::*;
+    use crate::collect::jira::work_item::tests::{changelog_issue, store_synced, synced_issue};
+    use crate::collect::jira::work_item::work_item_row;
+    use crate::core::db::{load_effort_candidates, upsert_pm_work, Database, PmWorkRow};
+    use crate::core::pm_work::{self, PmWorkInput};
+
+    const OLD: &str = "2026-01-02T09:00:00.000+0000";
+
+    /// Record `id` in `fact_pm_work` with the verdict the classifier gives
+    /// its stored title.
+    fn classify_stored(db: &Database, id: &str) {
+        let title: String = db
+            .connection()
+            .query_row(
+                "SELECT title FROM work_items WHERE id = ?1 AND source = 'jira'",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("stored row");
+        let verdict = pm_work::classify(&PmWorkInput {
+            title: &title,
+            ..Default::default()
+        });
+        upsert_pm_work(
+            db.connection(),
+            &PmWorkRow {
+                work_item_id: id.to_string(),
+                work_item_source: "jira".to_string(),
+                pm_name: None,
+                week_key: None,
+                verdict,
+            },
+        )
+        .expect("pm work row");
+    }
+
+    #[test]
+    fn a_jira_synced_story_pointed_child_scores_its_story_points() {
+        let issue = changelog_issue(synced_issue(
+            "TST-2",
+            "Build the importer for the staging tenant",
+            "Story",
+            OLD,
+            Some("TST-1"),
+            Some(5.0),
+            0,
+        ));
+        let row = work_item_row(&issue);
+        let fields = extract_fields(row.raw_json.as_deref());
+        assert_eq!(fields.story_points, Some(5.0));
+        assert_eq!(fields.parent_key.as_deref(), Some("TST-1"));
+
+        let verdict = score(&PmEffortInput {
+            item_type: &row.item_type,
+            age_days: Some(30),
+            counts: EffortCounts {
+                story_points: fields.story_points,
+                ..EffortCounts::default()
+            },
+        });
+        assert!(verdict.inputs_present.story_points);
+        assert_eq!(
+            verdict.effort_score,
+            Some(thresholds::BASE_SCORE + 5.0 * thresholds::STORY_POINT_WEIGHT)
+        );
+    }
+
+    #[test]
+    fn a_jira_synced_epic_counts_its_synced_children() {
+        let db = Database::open_in_memory().expect("db");
+        store_synced(
+            &db,
+            synced_issue(
+                "TST-1",
+                "Plan the importer rollout across tenants",
+                "Epic",
+                OLD,
+                None,
+                None,
+                0,
+            ),
+            0,
+        );
+        for (key, title) in [
+            ("TST-2", "Build the importer for the staging tenant"),
+            ("TST-3", "Backfill the importer for older tenant data"),
+        ] {
+            store_synced(
+                &db,
+                synced_issue(key, title, "Story", OLD, Some("TST-1"), None, 0),
+                0,
+            );
+        }
+        for id in ["TST-1", "TST-2", "TST-3"] {
+            classify_stored(&db, id);
+        }
+
+        let candidates = load_effort_candidates(db.connection()).expect("load");
+        let epic = candidates
+            .iter()
+            .find(|c| c.id == "TST-1")
+            .expect("the epic is a meaningful candidate");
+        assert_eq!(epic.item_type, "Epic");
+        assert_eq!(epic.epic_children_count, 2);
+    }
+}

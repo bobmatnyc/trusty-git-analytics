@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 
 use crate::collect::jira::model::{ChangelogApiFields, ChangelogIssue};
-use crate::core::db::work_items::WorkItemRow;
+use crate::core::db::work_items::{upsert_work_item, WorkItemRow};
 use crate::core::pm_effort::thresholds::STORY_POINT_FIELD_IDS;
 
 /// `work_items.source` for every row this module builds.
@@ -149,6 +149,23 @@ pub fn work_item_row(issue: &ChangelogIssue) -> WorkItemRow {
     }
 }
 
+/// Upsert the [`work_item_row`] for one synced ticket.
+///
+/// The one write `tga jira sync` makes to `work_items`; the scorer tests
+/// store tickets through it too, so they exercise the sync's own write.
+///
+/// # Errors
+///
+/// Returns [`crate::core::TgaError::DbError`] if the upsert fails.
+/// Test: `a_re_sync_after_scoring_adds_no_rows`,
+/// `run_sync_upserts_one_work_item_per_synced_ticket`.
+pub fn upsert_synced_work_item(
+    conn: &rusqlite::Connection,
+    issue: &ChangelogIssue,
+) -> crate::core::Result<()> {
+    upsert_work_item(conn, &work_item_row(issue))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -259,6 +276,41 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// Store one search result the way `tga jira sync` does, without HTTP:
+    /// its `work_items` row ([`upsert_synced_work_item`]), its embedded status
+    /// transitions, and `comments` comment rows. Lets the scorer tests run
+    /// on a host where no mock server can bind a port.
+    pub(crate) fn store_synced(db: &crate::core::db::Database, issue: Value, comments: usize) {
+        use crate::core::db::{
+            upsert_comment_detail, upsert_ticket_transition, CommentDetailRow, TicketTransitionRow,
+        };
+        let issue = changelog_issue(issue);
+        let conn = db.connection();
+        upsert_synced_work_item(conn, &issue).expect("work item");
+        for t in &issue.transitions {
+            let row = TicketTransitionRow {
+                ticket_key: issue.key.clone(),
+                project_key: issue.project_key.clone(),
+                from_status: t.from_status.clone(),
+                to_status: t.to_status.clone(),
+                transitioned_at: t.created.to_rfc3339(),
+                author: t.author.clone(),
+            };
+            upsert_ticket_transition(conn, &row).expect("transition");
+        }
+        for i in 0..comments {
+            let row = CommentDetailRow {
+                ticket_key: issue.key.clone(),
+                comment_id: format!("{}-c{i}", issue.key),
+                project_key: issue.project_key.clone(),
+                author: None,
+                created_at: "2026-01-21T09:00:00+00:00".to_string(),
+                body_len: 2,
+            };
+            upsert_comment_detail(conn, &row).expect("comment");
+        }
     }
 
     /// A config pointing `tga jira sync` at `url` for project `TST`, with

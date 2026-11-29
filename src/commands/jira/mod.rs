@@ -40,13 +40,12 @@ use tga::collect::errors::CollectError;
 use tga::collect::jira::sync::{
     build_jql, plan_cursor, resolve_scope, validate_project_key, CursorPlan,
 };
-use tga::collect::jira::work_item::work_item_row;
+use tga::collect::jira::work_item::upsert_synced_work_item;
 use tga::collect::jira::{ChangelogIssue, JiraClient, JiraTransition};
 use tga::core::config::Config;
 use tga::core::db::{
     check_freshness, get_cursor, list_cursor_projects, set_cursor, upsert_comment_detail,
-    upsert_ticket_transition, upsert_work_item, CommentDetailRow, Database, FreshnessStatus,
-    TicketTransitionRow,
+    upsert_ticket_transition, CommentDetailRow, Database, FreshnessStatus, TicketTransitionRow,
 };
 
 /// Page size for `search_with_changelog` calls within one sync run. Kept
@@ -324,7 +323,7 @@ pub async fn run_sync(config: Config, db: &mut Database, args: JiraSyncArgs) -> 
         // whose comments fail still has honest type, status, parent and
         // story-point data. Upsert keyed (key, 'jira'): a re-run adds no row.
         if !args.dry_run {
-            upsert_work_item(db.connection(), &work_item_row(issue))?;
+            upsert_synced_work_item(db.connection(), issue)?;
         }
         work_items_upserted += 1;
 
