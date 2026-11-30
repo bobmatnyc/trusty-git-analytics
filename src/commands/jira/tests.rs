@@ -561,6 +561,88 @@ mod sync_e2e {
             "an empty-result run must not regress the stored cursor"
         );
     }
+
+    /// Issue #301: a project whose key is the JQL reserved word `IS` syncs.
+    ///
+    /// The search mock answers only the quoted query, the way JIRA accepts
+    /// `project = "IS"`. Any other JQL — the old unquoted `project = IS` —
+    /// falls through to a 400 carrying JIRA's reserved-word error, which is
+    /// what the weekly run saw.
+    #[tokio::test]
+    async fn run_sync_quotes_a_reserved_word_project_key() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(body_partial_json(serde_json::json!({
+                "jql": "project = \"IS\" ORDER BY updated ASC"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issues": [{
+                    "key": "IS-1",
+                    "fields": {
+                        "project": {"key": "IS"},
+                        "updated": "2026-11-23T10:00:00.000+0000"
+                    },
+                    "changelog": {"histories": [{
+                        "author": {"displayName": "Jane Doe"},
+                        "created": "2026-11-23T09:00:00.000+0000",
+                        "items": [
+                            {"field": "status", "fromString": "To Do", "toString": "Done"}
+                        ]
+                    }]}
+                }]
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/3/search/jql"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "errorMessages": [
+                    "Error in the JQL Query: 'is' is a reserved JQL word. You must \
+                     surround it in quotation marks to use it in a query."
+                ]
+            })))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/IS-1/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments_response_body()))
+            .mount(&server)
+            .await;
+
+        let mut config = base_config(Some(server.uri()));
+        config.jira.as_mut().expect("jira section").project_key = Some("IS".to_string());
+        let mut db = Database::open_in_memory().expect("open");
+
+        let args = JiraSyncArgs {
+            project: None,
+            since: None,
+            backfill: false,
+            max_tickets: None,
+            dry_run: false,
+        };
+        run_sync(config, &mut db, args)
+            .await
+            .expect("project IS must sync");
+
+        let transitions: i64 = db
+            .connection()
+            .query_row("SELECT COUNT(*) FROM fact_ticket_transitions", [], |r| {
+                r.get(0)
+            })
+            .expect("count transitions");
+        assert_eq!(transitions, 1, "IS-1's transition must be written");
+
+        let cursor = get_cursor(db.connection(), "IS")
+            .expect("query cursor")
+            .expect("cursor recorded for IS");
+        assert_eq!(cursor.last_synced_at, "2026-11-23T10:00:00+00:00");
+        assert_eq!(cursor.tickets_synced, 1);
+    }
 }
 
 // ---- Partial-failure handling (the CRITICAL from PR #4067 review) --------

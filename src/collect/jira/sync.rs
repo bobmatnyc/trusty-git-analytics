@@ -43,20 +43,55 @@ pub struct SyncScope {
 /// window by the account's offset — hours, against a safety margin measured
 /// in seconds. [`jql_date`] carries the full argument and the guarantee.
 ///
+/// Why the project key is quoted: JIRA rejects a reserved word used as an
+/// unquoted value, so a project whose key is `IS` (or `AND`, `NOT`, …) got
+/// `project = IS` and an HTTP 400 on every sync (issue #301). A quoted
+/// string is always read as a value. See [`jql_string`].
+///
 /// # Errors
 ///
 /// Propagates [`jql_date`]'s config error when the bound cannot be rendered
 /// safely in `tz`. A scope with no `since` is infallible — it emits no date
 /// literal at all.
+///
+/// Test: `build_jql_without_since_omits_updated_clause`,
+/// `build_jql_with_since_includes_updated_clause`,
+/// `build_jql_quotes_a_reserved_word_project_key`,
+/// `build_jql_escapes_quote_and_backslash_in_the_project_key`.
 pub fn build_jql(scope: &SyncScope, tz: Tz) -> CollectResult<String> {
+    // #301: quote the key — an unquoted reserved word such as `IS` is a JQL 400.
+    let project = jql_string(&scope.project_key);
     Ok(match scope.since {
         Some(since) => format!(
-            "project = {} AND updated >= \"{}\" ORDER BY updated ASC",
-            scope.project_key,
+            "project = {project} AND updated >= \"{}\" ORDER BY updated ASC",
             jql_date(since, tz)?
         ),
-        None => format!("project = {} ORDER BY updated ASC", scope.project_key),
+        None => format!("project = {project} ORDER BY updated ASC"),
     })
+}
+
+/// Render `value` as a double-quoted JQL string literal.
+///
+/// Why escaping and not only quoting: [`validate_project_key`] keeps `"` and
+/// `\` out of keys on the `tga jira sync` path, but [`SyncScope`] is public
+/// and its key reaches [`build_jql`] without that check from library callers.
+/// Escaping `\` and `"` means no value can close the literal and append a
+/// clause.
+///
+/// What: wraps `value` in `"…"`, escaping `\` as `\\` and `"` as `\"`.
+///
+/// Test: `build_jql_escapes_quote_and_backslash_in_the_project_key`.
+fn jql_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// Resolve the effective sync scope from CLI/config inputs.
@@ -180,14 +215,14 @@ pub fn plan_cursor(
 
 /// Reject a project key that would not survive interpolation into JQL.
 ///
-/// Why: [`build_jql`] interpolates the key directly into the query string.
-/// This is not a security boundary — the value comes from `--project` or
-/// `config.yaml`, both operator-controlled — but an unvalidated key is a
-/// real robustness hazard: a quote or a boolean operator silently *widens*
-/// the query, and tickets from another project then advance *this*
-/// project's cursor, corrupting incremental state for both. A benign typo
-/// (a space, a reserved word) otherwise surfaces as an opaque JIRA 400
-/// instead of a local error naming the offending value.
+/// Why: [`build_jql`] interpolates the key into the query string as an
+/// escaped string literal (issue #301), so it cannot widen the query; this
+/// check is the earlier, clearer guard. It is not a security boundary — the
+/// value comes from `--project` or `config.yaml`, both operator-controlled —
+/// but a key JIRA could never hold (a space, a quote, a hyphen) would
+/// otherwise surface as an empty result or an opaque JIRA 400 instead of a
+/// local error naming the offending value. Reserved words such as `IS` are
+/// valid keys and pass.
 ///
 /// What: JIRA project keys are `[A-Za-z][A-Za-z0-9_]*`; anything else is
 /// rejected here rather than at the far end of an HTTP round-trip.
@@ -241,7 +276,7 @@ mod tests {
         };
         assert_eq!(
             build_jql(&scope, Tz::America__New_York).expect("renders"),
-            "project = PROJ AND updated >= \"2026-01-03 05:00\" ORDER BY updated ASC"
+            "project = \"PROJ\" AND updated >= \"2026-01-03 05:00\" ORDER BY updated ASC"
         );
     }
 
@@ -253,7 +288,7 @@ mod tests {
         };
         assert_eq!(
             build_jql(&scope, Tz::UTC).expect("renders"),
-            "project = PROJ ORDER BY updated ASC"
+            "project = \"PROJ\" ORDER BY updated ASC"
         );
     }
 
@@ -265,7 +300,41 @@ mod tests {
         };
         assert_eq!(
             build_jql(&scope, Tz::UTC).expect("renders"),
-            "project = PROJ AND updated >= \"2026-01-01 00:00\" ORDER BY updated ASC"
+            "project = \"PROJ\" AND updated >= \"2026-01-01 00:00\" ORDER BY updated ASC"
+        );
+    }
+
+    /// Issue #301: `IS` is a JQL reserved word, so an unquoted `project = IS`
+    /// is a 400. The key must reach JIRA as a string literal, with and
+    /// without the `updated` bound.
+    #[test]
+    fn build_jql_quotes_a_reserved_word_project_key() {
+        let mut scope = SyncScope {
+            project_key: "IS".into(),
+            since: None,
+        };
+        assert_eq!(
+            build_jql(&scope, Tz::UTC).expect("renders"),
+            "project = \"IS\" ORDER BY updated ASC"
+        );
+        scope.since = Some(dt("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            build_jql(&scope, Tz::UTC).expect("renders"),
+            "project = \"IS\" AND updated >= \"2026-01-01 00:00\" ORDER BY updated ASC"
+        );
+    }
+
+    /// A key that skipped `validate_project_key` (a library caller building
+    /// `SyncScope` directly) still cannot close the literal.
+    #[test]
+    fn build_jql_escapes_quote_and_backslash_in_the_project_key() {
+        let scope = SyncScope {
+            project_key: r#"A" OR project = "B\"#.into(),
+            since: None,
+        };
+        assert_eq!(
+            build_jql(&scope, Tz::UTC).expect("renders"),
+            r#"project = "A\" OR project = \"B\\" ORDER BY updated ASC"#
         );
     }
 
@@ -438,7 +507,7 @@ mod tests {
 
     #[test]
     fn validate_project_key_accepts_conventional_keys() {
-        for key in ["PROJ", "API", "Proj2", "a_b9"] {
+        for key in ["PROJ", "API", "Proj2", "a_b9", "IS"] {
             assert!(validate_project_key(key).is_ok(), "{key} must be accepted");
         }
     }
