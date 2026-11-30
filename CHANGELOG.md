@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.11.1] — 2026-11-30
+
+### Fixed
+
+- `tga jira sync` and other JIRA queries now quote the project key in JQL, so a project key that is a JQL reserved word (such as `IS`) no longer returns HTTP 400 (#301, [#302](https://github.com/bobmatnyc/trusty-git-analytics/pull/302)).
+
 ## [10.11.0] — 2026-11-30
 
 ### Added
