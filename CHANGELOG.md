@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.11.1] — 2026-11-30
+
+### Fixed
+
+- `tga jira sync` now quotes the project key in its JQL (`project = "IS"`), so a project whose key is a JQL reserved word such as `IS` no longer fails every sync with HTTP 400 from `/rest/api/3/search/jql`. A `"` or `\` in a key reaching the query builder is escaped, so it cannot close the string (#301, [#302](https://github.com/bobmatnyc/trusty-git-analytics/pull/302)).
+
 ## [10.11.0] — 2026-11-30
 
 ### Added
