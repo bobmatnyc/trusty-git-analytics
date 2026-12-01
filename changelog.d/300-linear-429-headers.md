@@ -1,4 +1,0 @@
-Fixed
-- `tga linear` bulk reads (issues, teams, history, comments, reference entities) now wait out an HTTP 429 using Linear's own headers: `Retry-After` when it parses as seconds, else the `X-RateLimit-*-Reset` time of the exhausted window, capped at one hour and still bounded by the run-wide retry budget. A 429 without `Retry-After` used to retry after 1/2/4 s and fail in seconds (#300).
-- Each 429, 503 or RATELIMITED response logs one warn line with the status, `Retry-After`, the requests and complexity `Remaining`/`Reset` values, the GraphQL error code and the computed wait. The API key is never logged (#300).
-- When a request window has 100 or fewer requests left, bulk reads pause between requests to spread the rest over the time to the reset (at most 60 s per pause) instead of bursting into a 429 (#300).

@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.12.0] — 2026-12-01
+
+### Fixed
+
+- A Linear assignee whose name or display name is an email address no longer has that email stored, credited or printed as a name. `tga linear sync` stores the next real name instead (the address goes to the email field when Linear sent none), the weekly closed-issue table and `tga linear match-report` skip email-shaped names already in the database, and an assignee known only by email is credited as "unnamed assignee" (#280). Assignees known only by email now merge into a single "unnamed assignee" row per team-week in the weekly table, and a matched developer whose tga name is an email is credited under the Linear name instead. ([#304](https://github.com/bobmatnyc/trusty-git-analytics/pull/304))
+- `tga linear` bulk reads (issues, teams, history, comments, reference entities) now wait out an HTTP 429 using Linear's own headers: `Retry-After` when it parses as seconds, else the `X-RateLimit-*-Reset` time of the exhausted window, capped at one hour and still bounded by the run-wide retry budget. A 429 without `Retry-After` used to retry after 1/2/4 s and fail in seconds (#300). ([#305](https://github.com/bobmatnyc/trusty-git-analytics/pull/305))
+- Each 429, 503 or RATELIMITED response logs one warn line with the status, `Retry-After`, the requests and complexity `Remaining`/`Reset` values, the GraphQL error code and the computed wait. The API key is never logged (#300). ([#305](https://github.com/bobmatnyc/trusty-git-analytics/pull/305))
+- When a request window has 100 or fewer requests left, bulk reads pause between requests to spread the rest over the time to the reset (at most 60 s per pause) instead of bursting into a 429 (#300). ([#305](https://github.com/bobmatnyc/trusty-git-analytics/pull/305))
+
 ## [10.11.1] — 2026-11-30
 
 ### Fixed
