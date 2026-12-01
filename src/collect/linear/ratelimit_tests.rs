@@ -9,7 +9,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 const NOW_MS: i64 = 1_800_000_000_000;
 
 /// A key-shaped secret no log line may carry.
-const FAKE_API_KEY: &str = "lin_api_300SecretKeyThatMustNeverBeLogged0000";
+const FAKE_API_KEY: &str = "fake-key-300-SecretThatMustNeverBeLogged0000";
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
@@ -61,6 +61,29 @@ fn unparsable_retry_after_falls_through_to_the_reset_headers() {
         ("X-RateLimit-Requests-Reset", &at(30_000)),
     ]);
     assert_eq!(throttle_wait(&h, NOW_MS), Some(Duration::from_secs(30)));
+}
+
+/// #300 critic finding: a reset already passed (elapsed window or clock
+/// skew) is no wait at all, so it falls back to the policy backoff instead of
+/// four back-to-back retries. An explicit `Retry-After: 0` still means "now".
+#[test]
+fn an_elapsed_reset_falls_back_to_the_policy_backoff() {
+    let passed = headers(&[
+        ("X-RateLimit-Requests-Remaining", "0"),
+        ("X-RateLimit-Requests-Reset", &at(-5_000)),
+    ]);
+    assert_eq!(throttle_wait(&passed, NOW_MS), None);
+    let now = headers(&[
+        ("X-RateLimit-Requests-Remaining", "0"),
+        ("X-RateLimit-Requests-Reset", &at(0)),
+    ]);
+    assert_eq!(throttle_wait(&now, NOW_MS), None);
+    let retry_now = headers(&[
+        ("Retry-After", "0"),
+        ("X-RateLimit-Requests-Remaining", "0"),
+        ("X-RateLimit-Requests-Reset", &at(-5_000)),
+    ]);
+    assert_eq!(throttle_wait(&retry_now, NOW_MS), Some(Duration::ZERO));
 }
 
 /// Fallback: no usable header is `None`, so `with_retry` uses the policy's
@@ -187,7 +210,10 @@ fn throttle_log_records_the_header_values_and_never_the_key() {
         assert!(logs_contain(needle), "log line lacks `{needle}`");
     }
     assert!(!logs_contain(FAKE_API_KEY), "the API key reached the log");
-    assert!(!logs_contain("lin_api_"), "a key prefix reached the log");
+    assert!(
+        !logs_contain(&FAKE_API_KEY[..16]),
+        "a key prefix reached the log"
+    );
 }
 
 /// Fail-Open check: a 429 that outlives the retry policy is an error, never

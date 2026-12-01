@@ -43,16 +43,20 @@ const UNRECOGNISED_CODE: &str = "<unrecognised>";
 /// Why: #300 AC1 — a 429 without `Retry-After` must still wait for the
 /// window Linear says is exhausted, not retry in 1 s and fail.
 /// What: `Retry-After` when it parses as whole seconds, else
-/// [`ratelimit_reset_delay`], capped at [`MAX_THROTTLE_WAIT`]. `None` when
-/// neither header is usable; `with_retry` then uses the policy backoff.
+/// a non-zero [`ratelimit_reset_delay`], capped at [`MAX_THROTTLE_WAIT`].
+/// `None` when neither header is usable or the reset has passed;
+/// `with_retry` then uses the policy backoff.
 /// Test: `a_429_with_only_reset_headers_waits_the_reset_delay`,
 /// `retry_after_wins_over_the_reset_headers`,
 /// `unparsable_retry_after_falls_through_to_the_reset_headers`,
 /// `no_usable_header_falls_back_to_the_policy_backoff`,
-/// `the_wait_is_capped_at_one_window`.
+/// `the_wait_is_capped_at_one_window`,
+/// `an_elapsed_reset_falls_back_to_the_policy_backoff`.
 pub(super) fn throttle_wait(headers: &HeaderMap, now_ms: i64) -> Option<Duration> {
     retry_after(headers)
-        .or_else(|| ratelimit_reset_delay(headers, now_ms))
+        // #300: an elapsed reset (or clock skew) is no hint at all; fall back
+        // to the policy backoff. Only an explicit `Retry-After: 0` means "now".
+        .or_else(|| ratelimit_reset_delay(headers, now_ms).filter(|wait| !wait.is_zero()))
         .map(|wait| wait.min(MAX_THROTTLE_WAIT))
 }
 
