@@ -275,6 +275,71 @@ async fn fetch_team_issues_page_retries_a_429_then_succeeds() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "429 then 200");
 }
 
+/// #300 AC4: a 429 carrying only the `X-RateLimit-Requests-*` headers waits
+/// for the exhausted window's reset through `post_bulk`, not the 1 ms policy
+/// backoff. Binds a mock-server port, so it runs on EVO, not in the Mac
+/// sandbox.
+#[tokio::test]
+async fn a_429_with_only_reset_headers_waits_the_reset_delay() {
+    let server = MockServer::start().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let throttled = ResponseTemplate::new(429)
+        .insert_header("X-RateLimit-Requests-Remaining", "0")
+        .insert_header("X-RateLimit-Requests-Reset", (now_ms + 400).to_string());
+    let calls = mount_failing(&server, 1, throttled).await;
+    let policy = RetryPolicy {
+        max_attempts: 2,
+        max_total_delay: std::time::Duration::from_secs(5),
+        ..fast_retry()
+    };
+    let started = std::time::Instant::now();
+    mock_client(&server.uri())
+        .with_retry_policy(policy)
+        .fetch_team_issues_page(&eng(true), None, ISSUES_PAGE_SIZE, 1)
+        .await
+        .expect("retried after the reset");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(300),
+        "waited {waited:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "waited {waited:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// #300 AC4: a 429's `Retry-After` is honoured through `post_bulk`, ahead of
+/// the policy backoff. Binds a mock-server port, so it runs on EVO.
+#[tokio::test]
+async fn a_429_with_retry_after_honours_it() {
+    let server = MockServer::start().await;
+    let throttled = ResponseTemplate::new(429).insert_header("Retry-After", "1");
+    let calls = mount_failing(&server, 1, throttled).await;
+    let policy = RetryPolicy {
+        max_attempts: 2,
+        max_total_delay: std::time::Duration::from_secs(5),
+        ..fast_retry()
+    };
+    let started = std::time::Instant::now();
+    mock_client(&server.uri())
+        .with_retry_policy(policy)
+        .fetch_team_issues_page(&eng(true), None, ISSUES_PAGE_SIZE, 1)
+        .await
+        .expect("retried after Retry-After");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(900),
+        "waited {waited:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "waited {waited:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 /// The all-teams mode reads every page of `teams`.
 #[tokio::test]
 async fn fetch_teams_pages_every_team() {

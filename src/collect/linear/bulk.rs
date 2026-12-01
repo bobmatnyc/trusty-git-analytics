@@ -17,9 +17,11 @@ use chrono::{DateTime, Utc};
 
 use super::client::{redacted_body_excerpt, LinearClient};
 use super::issue::{parse_issue_node, LinearIssue, ISSUE_FIELDS};
+use super::ratelimit;
 use super::sync;
 use crate::collect::errors::{CollectError, Result};
 use crate::collect::jira::retry::with_retry;
+use tracing::info;
 
 /// Issues requested per page. Fifty keeps one page of the full
 /// [`ISSUE_FIELDS`] selection, with its nested `labels` connection, well
@@ -146,9 +148,11 @@ impl LinearClient {
     /// array to [`CollectError::LinearBulkApi`], with the body scrubbed of
     /// the key.
     /// What: one un-retried attempt; callers wrap it in `with_retry`, because
-    /// a `reqwest::RequestBuilder` is single-use. A RATELIMITED wait is the
-    /// `Retry-After` header when sent, else [`ratelimit_reset_delay`], else
-    /// the policy's own backoff.
+    /// a `reqwest::RequestBuilder` is single-use. A 429, 503 or RATELIMITED
+    /// wait is [`ratelimit::throttle_wait`] (#300: `Retry-After`, else the
+    /// `X-RateLimit-*-Reset` headers, capped), else the policy's own backoff,
+    /// and each one logs a warn line. A 2xx whose request window runs low
+    /// pauses for [`ratelimit::pace_delay`] before returning.
     /// Test: `ratelimited_400_is_retried_like_a_429`,
     /// `ratelimited_past_the_retry_policy_fails`, `other_400_is_not_retried`,
     /// `ratelimited_retry_waits_for_the_exhausted_window_reset`.
@@ -172,23 +176,23 @@ impl LinearClient {
             .await
             .map_err(CollectError::Http)?;
         let status = resp.status();
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(std::time::Duration::from_secs);
+        // #300: one read of the headers serves the 429 wait, the 400
+        // RATELIMITED wait, the throttle log and the pacing decision.
+        let headers = resp.headers().clone();
+        let now_ms = Utc::now().timestamp_millis();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         {
-            return Err(CollectError::Throttled {
-                status: status.as_u16(),
-                retry_after,
-            });
+            // #300: a 429 without Retry-After waits for the reset headers,
+            // and the log names the limit that was hit.
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ratelimit::throttled_error(
+                status.as_u16(),
+                &headers,
+                &text,
+                now_ms,
+            ));
         }
-        // #190: Linear reports a rate limit as HTTP 400 with a RATELIMITED
-        // GraphQL error; it is a throttle, so `with_retry` waits and retries.
-        let reset_wait = ratelimit_reset_delay(resp.headers(), Utc::now().timestamp_millis());
         let not_found = |entity: String| CollectError::LinearNotFound {
             status: status.as_u16(),
             scope: scope.to_string(),
@@ -203,11 +207,15 @@ impl LinearClient {
         };
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            if status == reqwest::StatusCode::BAD_REQUEST && is_ratelimited(&text) {
-                return Err(CollectError::Throttled {
-                    status: status.as_u16(),
-                    retry_after: retry_after.or(reset_wait),
-                });
+            // #190: Linear reports a rate limit as HTTP 400 with a RATELIMITED
+            // GraphQL error; it is a throttle, so `with_retry` waits and retries.
+            if status == reqwest::StatusCode::BAD_REQUEST && ratelimit::is_ratelimited(&text) {
+                return Err(ratelimit::throttled_error(
+                    status.as_u16(),
+                    &headers,
+                    &text,
+                    now_ms,
+                ));
             }
             // #190 step 6: Linear's not-found answer, should it arrive as a 400.
             if status == reqwest::StatusCode::BAD_REQUEST {
@@ -233,6 +241,17 @@ impl LinearClient {
                     &self.api_key,
                 )));
             }
+        }
+        // #300 AC3: slow down while a request window runs low instead of
+        // bursting into a 429.
+        if let Some(pause) = ratelimit::pace_delay(&headers, now_ms) {
+            info!(
+                scope,
+                page,
+                pause_ms = pause.as_millis() as u64,
+                "Linear request budget low; pacing"
+            );
+            tokio::time::sleep(pause).await;
         }
         Ok(json["data"].take())
     }
@@ -432,50 +451,6 @@ fn not_found_entity(errors: &serde_json::Value) -> Option<String> {
         entity = Some(this);
     }
     entity.map(String::from)
-}
-
-/// Whether a Linear error body carries a `RATELIMITED` GraphQL error code
-/// (#190 step 3). Linear's rate-limit documentation: HTTP 400 with
-/// `errors[].extensions.code = "RATELIMITED"`.
-fn is_ratelimited(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["errors"].as_array().cloned())
-        .is_some_and(|errors| {
-            errors
-                .iter()
-                .any(|e| e["extensions"]["code"].as_str() == Some("RATELIMITED"))
-        })
-}
-
-/// The wait until the exhausted Linear rate-limit window resets.
-///
-/// Why: #190 step 3 — retrying a RATELIMITED request before its window
-/// resets only spends the retry budget.
-/// What: for each window Linear documents (`X-RateLimit-Requests-*`,
-/// `X-RateLimit-Complexity-*`, `X-RateLimit-Endpoint-Requests-*`) whose
-/// `Remaining` header is 0 or less, the time from `now_ms` to its `Reset`
-/// header (UTC epoch milliseconds); the longest such wait, never negative.
-/// `None` when no window reports itself exhausted, so the policy's own
-/// backoff applies. The retry budget still caps the sleep.
-/// Test: `ratelimited_retry_waits_for_the_exhausted_window_reset`.
-fn ratelimit_reset_delay(
-    headers: &reqwest::header::HeaderMap,
-    now_ms: i64,
-) -> Option<std::time::Duration> {
-    let number = |name: String| -> Option<i64> {
-        headers
-            .get(name.as_str())
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<i64>().ok())
-    };
-    ["requests", "complexity", "endpoint-requests"]
-        .into_iter()
-        .filter(|w| number(format!("x-ratelimit-{w}-remaining")).is_some_and(|r| r <= 0))
-        .filter_map(|w| number(format!("x-ratelimit-{w}-reset")))
-        .map(|reset| u64::try_from(reset.saturating_sub(now_ms)).unwrap_or(0))
-        .max()
-        .map(std::time::Duration::from_millis)
 }
 
 #[cfg(test)]
