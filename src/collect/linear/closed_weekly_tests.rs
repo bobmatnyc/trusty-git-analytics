@@ -250,3 +250,107 @@ fn unparseable_completed_at_fails_and_keeps_rows() {
     assert!(err.to_string().contains("PLA-9"), "{err}");
     assert_eq!(rows(&db).len(), 1);
 }
+
+/// #280: a matched tga developer whose canonical name is an email (a
+/// git-author identity) is credited under the Linear name, else the unnamed
+/// label, and the row still carries the developer id.
+#[test]
+fn an_email_named_developer_is_never_credited_by_email() {
+    let mut db = Database::open_in_memory().expect("db");
+    let dev = insert_author(db.connection(), "dev@example.com", "dev@example.com", "[]");
+    let c = db.connection();
+    let at = Some("2026-03-02T00:00:00Z");
+    insert_issue(
+        c,
+        "PLA-1",
+        "completed",
+        at,
+        Some(("Dev", "dev@example.com")),
+    );
+    insert_issue(c, "PLA-2", "completed", at, Some(("", "dev@example.com")));
+    c.execute(
+        "UPDATE linear_issues SET assignee_id = NULL, assignee_name = NULL \
+         WHERE identifier = 'PLA-2'",
+        [],
+    )
+    .expect("email-only assignee");
+
+    let idx = index(&db);
+    rebuild_closed_weekly(db.connection_mut(), &idx).expect("rebuild");
+    let got = rows(&db);
+    let leaked: Vec<&String> = got
+        .iter()
+        .map(|r| &r.1)
+        .filter(|n| n.contains('@'))
+        .collect();
+    assert!(leaked.is_empty(), "email as developer_name: {got:?}");
+    assert!(got.iter().all(|r| r.0 == Some(dev)), "{got:?}");
+}
+
+/// #280: an email stored as a Linear assignee name (issue row or
+/// `linear_users`), or an email-only assignee, never becomes a credited
+/// name; a normal name is unchanged.
+#[test]
+fn email_shaped_assignee_names_are_never_credited() {
+    let mut db = Database::open_in_memory().expect("db");
+    let c = db.connection();
+    // Issue-row name and display name are the email; so is the
+    // `linear_users` name, but its display name is not.
+    c.execute(
+        "INSERT INTO linear_issues (identifier, title, state, team, team_key, fetched_at, \
+                                    linear_id, state_type, completed_at, assignee_id, \
+                                    assignee_name, assignee) \
+         VALUES ('PLA-1', 't', 'Done', 'Pace', 'PLA', '2026-01-01T00:00:00Z', 'PLA-1', \
+                 'completed', '2026-03-02T00:00:00Z', 'user-jane', \
+                 'jane.doe@example.com', 'jane.doe@example.com')",
+        [],
+    )
+    .expect("insert PLA-1");
+    c.execute(
+        "INSERT INTO linear_users (id, name, display_name, raw_json, fetched_at) \
+         VALUES ('user-jane', 'jane.doe@example.com', 'jdoe', '{}', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .expect("insert user");
+    // No display name at all: only the email.
+    insert_issue(
+        c,
+        "PLA-2",
+        "completed",
+        Some("2026-03-03T00:00:00Z"),
+        Some(("", "bob@example.com")),
+    );
+    c.execute(
+        "UPDATE linear_issues SET assignee_id = NULL, assignee_name = NULL \
+         WHERE identifier = 'PLA-2'",
+        [],
+    )
+    .expect("email-only assignee");
+    insert_issue(
+        c,
+        "PLA-3",
+        "completed",
+        Some("2026-03-04T00:00:00Z"),
+        Some(("Ada", "ada@example.com")),
+    );
+
+    let idx = index(&db);
+    let read = closed_issues(db.connection(), &idx, None, None).expect("read");
+    let leaked: Vec<String> = read
+        .issues
+        .iter()
+        .flat_map(|i| {
+            [
+                i.assignee_name.clone().unwrap_or_default(),
+                i.credited_name(),
+            ]
+        })
+        .filter(|n| n.contains('@'))
+        .collect();
+    assert!(leaked.is_empty(), "email used as a name: {leaked:?}");
+
+    rebuild_closed_weekly(db.connection_mut(), &idx).expect("rebuild");
+    let mut names: Vec<String> = rows(&db).into_iter().map(|r| r.1).collect();
+    names.sort();
+    assert_eq!(names, vec!["Ada", "jdoe", "unnamed assignee"]);
+}

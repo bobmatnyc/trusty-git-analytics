@@ -25,7 +25,45 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rusqlite::{params, Connection};
 
 use super::developer::{DeveloperIndex, DeveloperMatch};
+use crate::core::email::{contains_email, is_email_token};
 use crate::core::errors::{Result, TgaError};
+
+/// The name an assignee with neither a tga identity nor a Linear name is
+/// credited under.
+pub const UNNAMED_ASSIGNEE: &str = "unnamed assignee";
+
+/// `(email, name)` of one Linear person from `email` and name `candidates`
+/// in preference order.
+///
+/// Why: Linear sets a user's `name` to their email when they gave none, and
+/// tga must never store, credit or print an email as a name (#280).
+/// What: the name is the first candidate that is non-blank and carries no
+/// email; a candidate that is a bare address fills a missing `email`, so
+/// identity matching keeps it.
+/// Test: `closed_weekly_tests::email_shaped_assignee_names_are_never_credited`,
+/// `issue::tests::parse_issue_node_never_stores_an_email_as_assignee_name`.
+pub fn person_identity(
+    email: Option<String>,
+    candidates: impl IntoIterator<Item = Option<String>>,
+) -> AssigneeIdentity {
+    let mut email = email.filter(|e| !e.trim().is_empty());
+    let mut name = None;
+    for c in candidates.into_iter().flatten() {
+        let t = c.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !contains_email(t) {
+            name = Some(c);
+            break;
+        }
+        // #280: an email-shaped name is an address, never a name.
+        if email.is_none() && !t.contains(char::is_whitespace) && is_email_token(t) {
+            email = Some(t.to_string());
+        }
+    }
+    (email, name)
+}
 
 /// One closed issue with its assignee resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,14 +86,17 @@ pub struct ClosedIssue {
 
 impl ClosedIssue {
     /// The name the issue is credited under: the developer's canonical name,
-    /// else the Linear name, else the Linear email.
+    /// else the Linear name, else [`UNNAMED_ASSIGNEE`]. Never an email.
     pub fn credited_name(&self) -> String {
         self.developer
             .as_ref()
             .map(|d| d.name.clone())
+            // #280: a git-author canonical name can be an email; the
+            // developer id still keys the row, so fall through to the name.
+            .filter(|n| !contains_email(n))
             .or_else(|| self.assignee_name.clone())
-            .or_else(|| self.assignee_email.clone())
-            .unwrap_or_default()
+            // #280: never fall back to the assignee email.
+            .unwrap_or_else(|| UNNAMED_ASSIGNEE.to_string())
     }
 }
 
@@ -110,21 +151,26 @@ pub fn closed_issues(
     // #272: canceled issues carry `state_type = 'canceled'` and fall out here.
     let mut stmt = conn.prepare(
         "SELECT li.identifier, li.team_key, li.completed_at, \
-                COALESCE(li.assignee_email, lu.email), \
-                COALESCE(li.assignee_name, lu.name, lu.display_name, li.assignee), \
-                li.assignee_id \
+                COALESCE(li.assignee_email, lu.email), li.assignee_id, \
+                li.assignee_name, lu.name, lu.display_name, li.assignee \
          FROM linear_issues li LEFT JOIN linear_users lu ON lu.id = li.assignee_id \
          WHERE li.state_type = 'completed' AND li.completed_at IS NOT NULL \
          ORDER BY li.identifier",
     )?;
     let rows = stmt.query_map([], |r| {
+        // #280: each name candidate separately, so an email-shaped one is
+        // skipped rather than winning a SQL COALESCE.
+        let names = (5..9)
+            .map(|i| r.get::<_, Option<String>>(i))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (email, name) = person_identity(r.get(3)?, names);
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
+            email,
+            name,
             r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
         ))
     })?;
     // #272 (D1f/D09): one Linear user resolves to one identity, whichever of
@@ -193,33 +239,24 @@ pub fn assignee_identities(conn: &Connection) -> Result<HashMap<String, Assignee
         }
     }
     let mut out: HashMap<String, AssigneeIdentity> = HashMap::new();
+    // #280: name columns are read separately and pass `person_identity`, so
+    // an email-shaped name never fills the name slot.
+    let identity = |r: &rusqlite::Row<'_>| {
+        let (email, name) = person_identity(r.get(1)?, [r.get(2)?, r.get(3)?]);
+        Ok((r.get::<_, String>(0)?, email, name))
+    };
     let mut stmt = conn.prepare(
-        "SELECT assignee_id, assignee_email, COALESCE(assignee_name, assignee) \
+        "SELECT assignee_id, assignee_email, assignee_name, assignee \
          FROM linear_issues WHERE assignee_id IS NOT NULL ORDER BY id",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-    for row in rows {
+    for row in stmt.query_map([], identity)? {
         let (id, email, name) = row?;
         let slot = out.entry(id).or_default();
         first(&mut slot.0, email);
         first(&mut slot.1, name);
     }
-    let mut users =
-        conn.prepare("SELECT id, email, COALESCE(name, display_name) FROM linear_users")?;
-    let rows = users.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-    for row in rows {
+    let mut users = conn.prepare("SELECT id, email, name, display_name FROM linear_users")?;
+    for row in users.query_map([], identity)? {
         let (id, email, name) = row?;
         if let Some(slot) = out.get_mut(&id) {
             first(&mut slot.0, email);
