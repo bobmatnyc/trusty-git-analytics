@@ -27,7 +27,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::collect::linear::closed_weekly::{assignee_identities, closed_issues, ClosedIssue};
+use crate::collect::linear::closed_weekly::{
+    assignee_identities, closed_issues, person_identity, ClosedIssue, UNNAMED_ASSIGNEE,
+};
 use crate::collect::linear::developer::DeveloperIndex;
 use crate::collect::pm_adapter::scope::bound_source;
 use crate::core::config::{split_github_slug, Config};
@@ -171,10 +173,6 @@ pub fn compute_match_report(
         unmatched_tga_authors,
     })
 }
-
-/// The label an assignee with neither a tga identity nor a display name
-/// renders under.
-const UNNAMED_ASSIGNEE: &str = "unnamed assignee";
 
 /// The name a closed issue is credited under in the match report: the
 /// resolved tga developer's name, else the Linear display name, else
@@ -361,19 +359,17 @@ fn linear_identities(
         .map(|(e, n)| (e, n, 1))
         .collect();
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT assignee_email, COALESCE(assignee_name, assignee), 1 \
+        "SELECT DISTINCT assignee_email, assignee_name, assignee, 1 \
          FROM linear_issues WHERE assignee_id IS NULL \
             AND (assignee_email IS NOT NULL OR assignee_name IS NOT NULL \
                  OR assignee IS NOT NULL) \
          UNION \
-         SELECT DISTINCT email, COALESCE(name, display_name), 0 FROM linear_users",
+         SELECT DISTINCT email, name, display_name, 0 FROM linear_users",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, Option<String>>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
+        // #280: an email-shaped name falls through to the next candidate.
+        let (email, name) = person_identity(r.get(0)?, [r.get(1)?, r.get(2)?]);
+        Ok((email, name, r.get::<_, i64>(3)?))
     })?;
     for row in rows {
         identities.push(row?);

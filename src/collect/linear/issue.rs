@@ -14,6 +14,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::closed_weekly::person_identity;
+
 /// The `Issue` selection set every Linear issue query sends (#190).
 ///
 /// `labelIds` is the complete id list and costs no query complexity; the
@@ -215,7 +217,8 @@ impl LinearIssue {
 /// `None`; the node itself is kept whole in [`LinearIssue::raw`].
 ///
 /// Test: `parse_issue_node_reads_every_field`,
-/// `parse_issue_node_tolerates_absent_optional_fields`.
+/// `parse_issue_node_tolerates_absent_optional_fields`,
+/// `parse_issue_node_never_stores_an_email_as_assignee_name`.
 #[must_use]
 pub fn parse_issue_node(identifier_fallback: &str, node: &serde_json::Value) -> LinearIssue {
     let parse_dt = |field: &str| -> Option<DateTime<Utc>> {
@@ -261,6 +264,12 @@ pub fn parse_issue_node(identifier_fallback: &str, node: &serde_json::Value) -> 
             "Linear issue has more attachments than the per-issue cap; the rest are not read"
         );
     }
+    let assignee = &node["assignee"];
+    // #280: Linear's `name` (and `displayName`) can be the user's email; never
+    // store one as a name. A bare address fills a missing `email`.
+    let (assignee_email, assignee_name) =
+        person_identity(text(&assignee["email"]), [text(&assignee["name"])]);
+    let display_name = person_identity(None, [text(&assignee["displayName"])]).1;
     LinearIssue {
         linear_id: text(&node["id"]),
         identifier: node["identifier"]
@@ -279,10 +288,10 @@ pub fn parse_issue_node(identifier_fallback: &str, node: &serde_json::Value) -> 
             .to_string(),
         team_id: text(&node["team"]["id"]),
         team_key: text(&node["team"]["key"]),
-        assignee: text(&node["assignee"]["displayName"]),
-        assignee_id: text(&node["assignee"]["id"]),
-        assignee_name: text(&node["assignee"]["name"]),
-        assignee_email: text(&node["assignee"]["email"]),
+        assignee: display_name,
+        assignee_id: text(&assignee["id"]),
+        assignee_name,
+        assignee_email,
         creator_id: text(&node["creator"]["id"]),
         priority: node["priority"].as_u64().unwrap_or(0) as u8,
         estimate: node["estimate"].as_f64(),
@@ -366,6 +375,34 @@ pub(crate) mod tests {
         assert!(issue.completed_at.is_some());
         assert!(!issue.is_archived());
         assert_eq!(issue.raw.as_ref(), Some(&node));
+    }
+
+    /// #280: a Linear user whose `name` is their email (and whose display
+    /// name is empty or also an email) stores no email as a name; the
+    /// address lands in `assignee_email` only when the API sent none.
+    #[test]
+    fn parse_issue_node_never_stores_an_email_as_assignee_name() {
+        for (name, display, email, want_email) in [
+            ("jane.doe@example.com", "", None, "jane.doe@example.com"),
+            (
+                "jane.doe@example.com",
+                "jane.doe@example.com",
+                Some("jane@corp.test"),
+                "jane@corp.test",
+            ),
+        ] {
+            let mut node = full_node("uuid-8", "ENG-8", "ENG");
+            node["assignee"] = serde_json::json!({
+                "id": "user-9", "name": name, "displayName": display, "email": email
+            });
+            let issue = parse_issue_node("", &node);
+            assert_eq!(issue.assignee_name, None, "{name}");
+            assert_eq!(issue.assignee, None, "{display}");
+            assert_eq!(issue.assignee_email.as_deref(), Some(want_email));
+        }
+        // A normal name is unchanged.
+        let issue = parse_issue_node("", &full_node("uuid-7", "ENG-7", "ENG"));
+        assert_eq!(issue.assignee_name.as_deref(), Some("Ada Lovelace"));
     }
 
     /// #190 step 3: the effort and work extractors read `description`, and the
