@@ -86,11 +86,14 @@ pub struct ClosedIssue {
 
 impl ClosedIssue {
     /// The name the issue is credited under: the developer's canonical name,
-    /// else the Linear name, else [`UNNAMED_ASSIGNEE`].
+    /// else the Linear name, else [`UNNAMED_ASSIGNEE`]. Never an email.
     pub fn credited_name(&self) -> String {
         self.developer
             .as_ref()
             .map(|d| d.name.clone())
+            // #280: a git-author canonical name can be an email; the
+            // developer id still keys the row, so fall through to the name.
+            .filter(|n| !contains_email(n))
             .or_else(|| self.assignee_name.clone())
             // #280: never fall back to the assignee email.
             .unwrap_or_else(|| UNNAMED_ASSIGNEE.to_string())
