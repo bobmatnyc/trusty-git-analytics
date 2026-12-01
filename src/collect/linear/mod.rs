@@ -20,6 +20,8 @@ pub mod developer;
 pub mod entities;
 pub mod issue;
 pub(crate) mod projection;
+// #300: rate-limit waits, pacing and the throttle log line.
+mod ratelimit;
 pub mod store;
 pub mod sync;
 // #272: workspace guard and read-only check.
