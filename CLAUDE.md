@@ -138,6 +138,7 @@ scripts/gate.sh --evo --post-status        # or GATE_EVO=1 scripts/gate.sh
 - `core`: error types, config structs, DB schema, migration runner
 - WAL mode pragma on every DB open
 - `anyhow` in `main.rs`, `thiserror` enums in library modules (never mix)
+- No Docker, container engine, VM or local Kubernetes on the Mac Studio (Bob, 12-04, standing rule). Never start Rancher Desktop, Docker, colima, lima, kind or minikube here, and brief no agent to. A docker command that fails on this Mac is expected: run containers, image builds, compose and k8s on the EVO Linux host. If work needs a local engine, raise it to the Architect instead.
 
 ### 🟡 Important
 - `collect`: git2 commit extraction, identity resolution, GitHub/JIRA clients
