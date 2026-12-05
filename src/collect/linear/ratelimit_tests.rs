@@ -114,16 +114,20 @@ fn the_wait_is_capped_at_one_window() {
     assert_eq!(MAX_THROTTLE_WAIT, Duration::from_secs(3600));
 }
 
-/// #300 AC3: a healthy budget is not paced; a low one spreads the requests
-/// left over the time to the reset; the pause is capped; a reset already
-/// passed does not pause.
+/// #300 AC3: every budget level spreads the requests left over the time to
+/// the reset — a full window paces lightly, a low one heavily; the pause is
+/// capped; a reset already passed does not pause.
 #[test]
 fn pace_delay_spreads_the_requests_left_over_the_window() {
+    // 4,999 left, one hour to the reset: 3,600 s / 5,000 slots = 720 ms.
     let healthy = headers(&[
         ("X-RateLimit-Requests-Remaining", "4999"),
         ("X-RateLimit-Requests-Reset", &at(3_600_000)),
     ]);
-    assert_eq!(pace_delay(&healthy, NOW_MS), None);
+    assert_eq!(
+        pace_delay(&healthy, NOW_MS),
+        Some(Duration::from_millis(720))
+    );
 
     // 99 left, 100 s to the reset: one request per second.
     let low = headers(&[
@@ -156,6 +160,89 @@ fn pace_delay_takes_the_tighter_request_window() {
         ("X-RateLimit-Endpoint-Requests-Reset", &at(50_000)),
     ]);
     assert_eq!(pace_delay(&h, NOW_MS), Some(Duration::from_secs(5)));
+}
+
+/// #300 criterion 3 (a): a budget far above the old 100-request low-water
+/// mark still paces when the reset is near, so a burst cannot drain the
+/// window before it resets.
+#[test]
+fn pace_delay_paces_an_ample_budget_with_a_near_reset() {
+    // 999 left, 100 s to the reset: 100 s / 1,000 slots = 100 ms.
+    let h = headers(&[
+        ("X-RateLimit-Requests-Remaining", "999"),
+        ("X-RateLimit-Requests-Reset", &at(100_000)),
+    ]);
+    assert_eq!(pace_delay(&h, NOW_MS), Some(Duration::from_millis(100)));
+}
+
+/// #300 criterion 3 (b): the complexity window counts. Its points left,
+/// read as requests at [`COMPLEXITY_POINTS_PER_REQUEST`] each, set the
+/// pause when they run out sooner than the requests window.
+#[test]
+fn pace_delay_takes_a_tighter_complexity_window() {
+    // Requests: 3,600 s / 5,000 slots = 720 ms. Complexity: 59,400 points
+    // = 99 requests at 600 points, so 3,600 s / 100 slots = 36 s.
+    let h = headers(&[
+        ("X-RateLimit-Requests-Remaining", "4999"),
+        ("X-RateLimit-Requests-Reset", &at(3_600_000)),
+        ("X-RateLimit-Complexity-Remaining", "59400"),
+        ("X-RateLimit-Complexity-Reset", &at(3_600_000)),
+    ]);
+    assert_eq!(COMPLEXITY_POINTS_PER_REQUEST, 600);
+    assert_eq!(pace_delay(&h, NOW_MS), Some(Duration::from_secs(36)));
+}
+
+/// #300 criterion 3 (c): the run-wide pacing budget clamps the pause that
+/// crosses it, then grants no more, and says so once at warn.
+#[test]
+#[tracing_test::traced_test]
+fn the_run_wide_pace_budget_stops_further_pauses() {
+    let budget = PaceBudget::new(Duration::from_secs(10));
+    let low = headers(&[
+        ("X-RateLimit-Requests-Remaining", "0"),
+        ("X-RateLimit-Requests-Reset", &at(6_000)),
+    ]);
+    assert_eq!(
+        next_pause(&low, NOW_MS, &budget),
+        Some(Duration::from_secs(6))
+    );
+    assert_eq!(
+        next_pause(&low, NOW_MS, &budget),
+        Some(Duration::from_secs(4)),
+        "the pause that crosses the cap is clamped to what is left"
+    );
+    assert_eq!(next_pause(&low, NOW_MS, &budget), None);
+    assert_eq!(next_pause(&low, NOW_MS, &budget), None);
+    logs_assert(|lines: &[&str]| {
+        match lines
+            .iter()
+            .filter(|l| l.contains("pacing budget spent"))
+            .count()
+        {
+            1 => Ok(()),
+            n => Err(format!("expected one budget-spent line, got {n}")),
+        }
+    });
+    assert_eq!(MAX_TOTAL_PACE, Duration::from_secs(3600));
+}
+
+/// #300 criterion 3 (d): no rate-limit headers means no pause, and nothing
+/// is charged to the run-wide pacing budget.
+#[test]
+fn no_rate_limit_headers_means_no_pause_and_no_budget_spent() {
+    let budget = PaceBudget::new(Duration::from_secs(1));
+    assert_eq!(next_pause(&HeaderMap::new(), NOW_MS, &budget), None);
+    let reset_only = headers(&[("X-RateLimit-Requests-Reset", &at(60_000))]);
+    assert_eq!(next_pause(&reset_only, NOW_MS, &budget), None);
+    let low = headers(&[
+        ("X-RateLimit-Requests-Remaining", "0"),
+        ("X-RateLimit-Requests-Reset", &at(60_000)),
+    ]);
+    assert_eq!(
+        next_pause(&low, NOW_MS, &budget),
+        Some(Duration::from_secs(1)),
+        "the whole budget was still there"
+    );
 }
 
 /// #300 AC2: the GraphQL code is read from the body; anything that is not a
