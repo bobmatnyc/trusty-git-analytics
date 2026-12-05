@@ -27,7 +27,7 @@ use crate::collect::github::reviewer_store::{
 use crate::collect::github::types::GitHubReview;
 use crate::collect::github::GitHubClient;
 use crate::core::config::GithubConfig;
-use crate::core::db::Database;
+use crate::core::db::{Database, ReviewerFaultCounts};
 
 use crate::collect::collector::CollectionStats;
 
@@ -126,12 +126,14 @@ pub(super) fn org_discovery_enabled(gh_cfg: &GithubConfig) -> bool {
 /// `futures::stream::buffer_unordered`, then serializes DB upserts after
 /// collecting results. A value of 0 or 1 produces serial behaviour
 /// (identical to the previous implementation). A per-PR HTTP failure skips
-/// that PR, and the pass continues; at the end a 404 is a counted warning and
-/// any other failure fails the reviewer stage (#146, see [`ingest_reviews`]).
+/// that PR, and the pass continues; at the end a 404 or (#314) a 403 is a
+/// counted warning and any other failure fails the reviewer stage (#146, see
+/// [`ingest_reviews`]). Sets `stats.reviewer_faults` (#314).
 /// Test: `fetch_reviewers_concurrency_upserts_all`,
 /// `a_reviewer_fetch_404_is_a_counted_warning_not_a_stage_failure`,
-/// `a_reviewer_fetch_403_fails_the_stage_once` in this module; the live API
-/// path is gated `#[ignore]`.
+/// `a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure` in this
+/// module, `reviewer_fault_tests::a_reviewer_pass_with_no_candidates_counts_zero`;
+/// the live API path is gated `#[ignore]`.
 ///
 /// #6553: a secondary rate limit no longer fails the run — see
 /// [`ingest_reviews`], which this delegates to once the client is built.
@@ -142,6 +144,9 @@ pub(super) async fn fetch_and_store_github_reviewers(
     stats: &mut CollectionStats,
     budget: &RunBudget,
 ) {
+    // #314: the pass ran, so the run row reads 0 / 0 / 0 rather than NULL
+    // even when nothing is selected or the pass fails before any fetch.
+    stats.reviewer_faults = Some(ReviewerFaultCounts::default());
     // #245: newest first, bounded by `review_fetch_max_prs`, and only PRs
     // never checked or updated since their last check. `--force-refresh-prs`
     // re-reads every GitHub PR.
@@ -195,12 +200,13 @@ pub(super) async fn fetch_and_store_github_reviewers(
 /// reviewer rows.
 /// Test: `a_secondary_rate_limit_leaves_the_reviewer_pass_partial_not_failed`,
 /// `a_reviewer_fetch_404_is_a_counted_warning_not_a_stage_failure`,
-/// `a_reviewer_fetch_403_fails_the_stage_once`.
+/// `a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure`.
 enum ReviewFetch {
     /// Reviews came back; the vector may legitimately be empty.
     Fetched(Vec<GitHubReview>),
     /// This PR alone failed and the pass carried on.
-    // #146: the status decides warning (404) or stage failure (anything else).
+    // #146, #314: the status decides warning (404, 403) or stage failure
+    // (anything else).
     Failed {
         /// HTTP status GitHub answered with; `None` for a transport, parse or
         /// slug failure that carries no status.
@@ -270,12 +276,14 @@ async fn fetch_reviews(
 /// marker (#245), so the next `tga collect` selects the PRs this run never
 /// reached, and failing the whole run made `fetch_pr_reviews: true`
 /// unusable unattended. Every other per-PR failure skips that PR and the pass
-/// continues; at the end [`FetchFaults`] records the 404s as one counted
-/// warning (exit 0) and every other failure as one stage failure (exit
-/// non-zero), each naming the pull requests (#146, owner ruling D28).
+/// continues; at the end [`FetchFaults`] records the 404s and (#314) the
+/// 403s as counted warnings (exit 0) and every other failure as one stage
+/// failure (exit non-zero), each naming the pull requests (#146, owner ruling
+/// D28), and stores the counts in `stats.reviewer_faults`.
 /// Test: `a_secondary_rate_limit_leaves_the_reviewer_pass_partial_not_failed`,
 /// `a_reviewer_fetch_404_is_a_counted_warning_not_a_stage_failure`,
-/// `a_reviewer_fetch_403_fails_the_stage_once`,
+/// `a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure`,
+/// `a_reviewer_fetch_5xx_or_401_still_fails_the_stage_once`,
 /// `fetch_reviewers_concurrency_upserts_all`.
 async fn ingest_reviews(
     db: &mut Database,
@@ -288,9 +296,32 @@ async fn ingest_reviews(
     // is the marker only for a PR whose `updated_at` is unknown.
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
     let fetched = fetch_reviews(gh_client, prs, concurrency).await;
+    let notices = gh_client.fetch_notices();
+    record_review_outcomes(db, fetched, prs.len(), &checked_at, notices, stats);
+}
 
+/// Store fetched reviews and turn the failures into faults and counts.
+///
+/// Why: #314 — the 403 arm and the reviews-checked marker need a test that
+/// does not bind a port; splitting the post-fetch half out of
+/// [`ingest_reviews`] gives that seam without a second code path.
+/// What: everything [`ingest_reviews`] does after the fetch — upserts, the
+/// #245 marker for a PR fetched and stored, the fetch notices, the #6553
+/// rate-limit fault, and the [`FetchFaults`] faults — then sets
+/// `stats.reviewer_faults`. `total` is how many PRs the pass attempted.
+/// Test: `reviewer_fault_tests::a_reviewer_403_is_a_warning_keeps_the_marker_and_is_reselected`,
+/// `reviewer_fault_tests::every_other_reviewer_failure_still_fails_the_stage_and_counts_as_other`.
+fn record_review_outcomes(
+    db: &mut Database,
+    fetched: Vec<(i64, String, u64, ReviewFetch)>,
+    total: usize,
+    checked_at: &str,
+    notices: Vec<String>,
+    stats: &mut CollectionStats,
+) {
     let mut rate_limited = 0usize;
-    let mut faults = FetchFaults::default();
+    // #314: a reviewer 403 is a named warning, not a stage failure.
+    let mut faults = FetchFaults::with_nonfatal_403();
     for (pr_db_id, repository, pr_number, outcome) in fetched {
         match outcome {
             ReviewFetch::Fetched(reviews) => {
@@ -314,7 +345,7 @@ async fn ingest_reviews(
                 // failed or rate-limited PR is never marked and stays
                 // selectable next run.
                 if stored_all {
-                    if let Err(e) = mark_reviews_checked(conn, pr_db_id, &checked_at) {
+                    if let Err(e) = mark_reviews_checked(conn, pr_db_id, checked_at) {
                         stats.skip_item(format!(
                             "reviews-checked marker failed for {repository}#{pr_number}: {e}"
                         ));
@@ -339,7 +370,7 @@ async fn ingest_reviews(
     // #6084: per-PR review failures are counted and skipped, which is right for
     // one bad PR and wrong for a rate limit — under a limit every remaining PR
     // "fails" and the pass would report a clean run holding partial data.
-    for notice in gh_client.fetch_notices() {
+    for notice in notices {
         stats.skip_item(format!("github reviewers: {notice}"));
     }
     if rate_limited > 0 {
@@ -351,13 +382,16 @@ async fn ingest_reviews(
              pull request(s) got no reviewer rows, so pr_reviewers is INCOMPLETE for this \
              run. Those pull requests keep no reviews-checked marker, so a later `tga \
              collect` selects them again (see #6553, #245)",
-            prs.len()
+            total
         );
         warn!("{msg}");
         stats.skip_item(msg);
     }
-    // #146: 404s as one warning, every other failure as one stage failure.
-    for fault in faults.into_faults(&REVIEWER_WORDING, prs.len()) {
+    // #314: the counts go to the run row before the tally is consumed.
+    stats.reviewer_faults = Some(faults.counts());
+    // #146: 404s as one warning, #314 403s as one warning, every other
+    // failure as one stage failure.
+    for fault in faults.into_faults(&REVIEWER_WORDING, total) {
         warn!("{fault}");
         stats.errors.push(fault);
     }

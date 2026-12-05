@@ -422,6 +422,39 @@ INDEX(`repo_name`, `iso_year`, `iso_week`).
 
 ---
 
+### `collect_run_reviewer_faults`
+
+One row per `tga collect` invocation (including the collect step of `tga audit`), recording
+how many GitHub reviewer fetches the run dropped. Migration
+`0045_collect_run_reviewer_faults.sql` (#314).
+
+A reviewer fetch that answers HTTP 403 (token scope or SAML SSO) is a named warning, not a
+stage failure: `tga collect` exits 0 for it, the pull request keeps its
+`reviews_checked_at`, and the next run selects it again. HTTP 404 stays a counted warning.
+Every other failure — 5xx after retries, 401, 410, transport and parse errors, a failure
+with no HTTP status — still fails the reviewer stage and the run. Rate-limited pull
+requests are not counted here (#6553).
+
+The row is inserted when the run starts and finished when it returns, on success and on
+error. A row with NULL `finished_at` is a run that died before it returned. A `--dry-run`
+writes no row. A failure to write the row is logged as a warning and never changes the
+run's own result.
+
+| Column | Type | Nullable | Notes |
+|---|---|---|---|
+| `run_id` | INTEGER PK | no | Rowid alias; increases per run |
+| `started_at` | TEXT | no | UTC ISO-8601 (RFC 3339, milliseconds, `Z`) |
+| `finished_at` | TEXT | yes | UTC ISO-8601; NULL while running or if the process died |
+| `reviewer_pass_ran` | INTEGER | no | 1 if the GitHub reviewer pass ran, else 0; default 0 |
+| `failed_403` | INTEGER | yes | Reviewer fetches answered HTTP 403 (non-fatal); NULL when the pass did not run |
+| `failed_404` | INTEGER | yes | Reviewer fetches answered HTTP 404 (non-fatal); NULL when the pass did not run |
+| `failed_other` | INTEGER | yes | Every other failed reviewer fetch, including no HTTP status (fatal); NULL when the pass did not run |
+
+The counts are NULL when no reviewer pass ran (no GitHub provider, `fetch_pr_reviews`
+off, or the run failed before the pass) and 0 when it ran clean.
+
+---
+
 ### `repo_walk_state`
 
 Per-repository full-history walk bookkeeping (issue #6073), so an incremental collection
@@ -1038,6 +1071,7 @@ Migrations live in `src/core/db/sql/` and are registered in
 | 41 | `0041_linear_attachments_pr_links.sql` | `linear_issue_attachments` and `pr_work_items` tables (#272) |
 | 42 | `0042_linear_closed_weekly.sql` | `fact_linear_closed_weekly` table (#272) |
 | 44 | `0044_fact_pm_effort_low_confidence.sql` | `low_confidence` column on `fact_pm_effort` (#310) |
+| 45 | `0045_collect_run_reviewer_faults.sql` | `collect_run_reviewer_faults` table (#314) |
 
 Migrations 17 and 21 carry a `PRAGMA table_info` pre-flight guard, because a pre-release
 build may already have added their columns and SQLite has no
@@ -1046,4 +1080,4 @@ module — `v17.rs` and `v21.rs` — so their `.sql` files are read as reference
 executed. Migration 21's registry entry carries an empty `sql` string to make that
 explicit.
 
-Future migrations continue from `0045_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.
+Future migrations continue from `0046_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.

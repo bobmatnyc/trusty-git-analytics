@@ -117,6 +117,9 @@ pub const CONSTRAINED: &[&str] = &[
     "classifications.ticket_id",
     "classifications.method",
     "classifications.top_level_category",
+    // #314 (migration v45): UTC ISO-8601 run timestamps.
+    "collect_run_reviewer_faults.started_at",
+    "collect_run_reviewer_faults.finished_at",
     "collection_runs.repo_name",
     "collection_runs.collected_at",
     "commit_work_items.commit_sha",

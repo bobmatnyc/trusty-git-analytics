@@ -10,8 +10,12 @@
 //! — a 403, a 5xx after retries, a transport or parse error — becomes one
 //! [`FaultSeverity::StageFailed`] fault, which makes `tga collect` exit
 //! non-zero. Rate limits never reach this type; #6553 handles them upstream.
+//! #314: on the reviewer pass only, a 403 is one named `ItemSkipped` warning
+//! instead ([`FetchFaults::with_nonfatal_403`]); the PR-list pass keeps 403
+//! fatal. [`FetchFaults::counts`] feeds the per-run fault row.
 //! Test: `crate::collect::github_pipeline::tests::a_reviewer_fetch_404_is_a_counted_warning_not_a_stage_failure`,
-//! `crate::collect::github_pipeline::tests::a_reviewer_fetch_403_fails_the_stage_once`,
+//! `crate::collect::github_pipeline::tests::a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure`,
+//! `tests` (this module's own),
 //! `crate::collect::pr_pipeline::tests::a_pr_list_404_is_a_counted_warning_not_a_stage_failure`,
 //! `crate::collect::pr_pipeline::tests::a_pr_list_403_fails_the_stage_once`.
 //!
@@ -22,6 +26,7 @@ use std::collections::BTreeMap;
 
 use crate::collect::errors::CollectError;
 use crate::collect::fault::CollectionFault;
+use crate::core::db::ReviewerFaultCounts;
 
 /// Most failed items one fault message lists by name; the rest are counted.
 const MAX_LISTED: usize = 20;
@@ -50,21 +55,62 @@ pub(crate) struct FaultWording<'a> {
 }
 
 /// Failed items of one fetch pass, split by how the run must treat them.
+///
+/// [`Default`] is the #146 rule (PR-list pass): only a 404 is non-fatal.
+/// [`Self::with_nonfatal_403`] is the reviewer pass's rule (#314).
 #[derive(Debug, Default)]
 pub(crate) struct FetchFaults {
     /// Items that answered HTTP 404.
     missing: Vec<String>,
+    /// Items that answered HTTP 403, when 403 is non-fatal (#314).
+    forbidden: Vec<String>,
     /// Every other failure, with its status when GitHub answered.
     failed: Vec<(String, Option<u16>)>,
+    /// Whether a 403 is a warning rather than a stage failure (#314).
+    nonfatal_403: bool,
 }
 
 impl FetchFaults {
+    /// A tally for the reviewer pass, where an HTTP 403 is non-fatal.
+    ///
+    /// Why: #314 (owner ruling) — a reviewer 403 means the token lacks scope
+    /// or SAML SSO for that repository; failing the whole `tga collect` for
+    /// it made `fetch_pr_reviews` unusable unattended. The PR is never marked
+    /// reviews-checked, so the next run selects it again.
+    /// What: 403s become one [`FaultSeverity::ItemSkipped`] warning naming the
+    /// pull requests; 404 is unchanged and every other status stays fatal.
+    /// Test: `tests::a_reviewer_403_is_a_warning_naming_the_prs_not_a_stage_failure`,
+    /// `tests::every_other_reviewer_failure_keeps_its_pre_314_severity`.
+    ///
+    /// [`FaultSeverity::ItemSkipped`]: crate::collect::FaultSeverity::ItemSkipped
+    pub(crate) fn with_nonfatal_403() -> Self {
+        Self {
+            nonfatal_403: true,
+            ..Self::default()
+        }
+    }
+
     /// Record one failed item (`owner/repo` or `owner/repo#N`).
     pub(crate) fn record(&mut self, item: String, status: Option<u16>) {
-        if status == Some(404) {
-            self.missing.push(item);
-        } else {
-            self.failed.push((item, status));
+        match status {
+            Some(404) => self.missing.push(item),
+            // #314: demoted only on the reviewer tally.
+            Some(403) if self.nonfatal_403 => self.forbidden.push(item),
+            _ => self.failed.push((item, status)),
+        }
+    }
+
+    /// The tally as the run row's counts (#314).
+    ///
+    /// What: 403s (demoted or not), 404s, and every other failure including
+    /// a status-less one.
+    /// Test: `tests::counts_split_403_404_and_everything_else`.
+    pub(crate) fn counts(&self) -> ReviewerFaultCounts {
+        let fatal_403 = self.failed.iter().filter(|(_, s)| *s == Some(403)).count();
+        ReviewerFaultCounts {
+            failed_403: self.forbidden.len() + fatal_403,
+            failed_404: self.missing.len(),
+            failed_other: self.failed.len() - fatal_403,
         }
     }
 
@@ -89,6 +135,21 @@ impl FetchFaults {
                 w.fetch,
                 w.lost,
                 listed(self.missing.iter().map(String::clone)),
+            )));
+        }
+        if !self.forbidden.is_empty() {
+            // #314: named and counted, never a stage failure.
+            self.forbidden.sort();
+            out.push(CollectionFault::item_skipped(format!(
+                "{}: {} of {total} {} answered HTTP 403 on the {} and {}: {}. The token lacks \
+                 the scope or SAML SSO authorization for that repository; these keep no \
+                 reviews-checked marker, so the next `tga collect` selects them again (see #314)",
+                w.label,
+                self.forbidden.len(),
+                w.noun,
+                w.fetch,
+                w.lost,
+                listed(self.forbidden.iter().map(String::clone)),
             )));
         }
         if !self.failed.is_empty() {

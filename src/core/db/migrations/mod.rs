@@ -303,6 +303,13 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "fact_pm_effort_low_confidence",
         sql: include_str!("../sql/0044_fact_pm_effort_low_confidence.sql"),
     },
+    // #314: one reviewer-fetch fault row per `tga collect`; additive, see
+    // the SQL file header.
+    Migration {
+        version: 45,
+        name: "collect_run_reviewer_faults",
+        sql: include_str!("../sql/0045_collect_run_reviewer_faults.sql"),
+    },
 ];
 
 /// Ensure the `schema_migrations` bookkeeping table exists.

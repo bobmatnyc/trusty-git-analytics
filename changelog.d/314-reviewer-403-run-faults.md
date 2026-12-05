@@ -1,0 +1,2 @@
+Changed
+- A GitHub reviewer fetch that answers HTTP 403 (token scope or SAML SSO) no longer fails `tga collect`. The run exits 0 and prints one warning naming the pull requests; those pull requests keep their `reviews_checked_at`, so the next `tga collect` selects them again. HTTP 404 stays a counted warning. A 5xx after retries, 401, 410, a transport or parse error, or a failure with no HTTP status still fails the reviewer stage and the run. The PR-list fetch keeps treating 403 as a stage failure (#314).
