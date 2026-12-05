@@ -3,7 +3,7 @@
 use tga::collect::collector::{FetchOutcome, PerRepoFetch};
 use tga::collect::CollectionPipeline;
 use tga::core::config::Config;
-use tga::core::db::Database;
+use tga::core::db::{begin_collect_run, finish_collect_run, Database, ReviewerFaultCounts};
 use tga::core::progress::ProgressBus;
 
 use crate::commands::args::CollectArgs;
@@ -77,11 +77,51 @@ pub async fn run_with_progress(
 /// happened, it does not abort anything — and a per-record skip never
 /// contributes. `--allow-stale` does not suppress it; that flag governs git
 /// remote freshness, not whether a write landed.
+///
+/// #314: every non-dry-run invocation writes one `collect_run_reviewer_faults`
+/// row: inserted before the stage runs, finished after it returns on every
+/// exit path, `Ok` or `Err`. A failure to write the row is logged at `warn`
+/// and never replaces the stage's own result.
 pub async fn run_reporting_fetch(
     config: Config,
     db: &mut Database,
     args: CollectArgs,
     progress: &ProgressBus,
+) -> anyhow::Result<Vec<PerRepoFetch>> {
+    // #314: a dry run persists nothing, so it records no run either.
+    let run_id = if args.dry_run {
+        None
+    } else {
+        begin_collect_run(db)
+            .inspect_err(|e| tracing::warn!("could not record the collect run row: {e}"))
+            .ok()
+    };
+    let mut reviewer = None;
+    let result = collect_stage(config, db, args, progress, &mut reviewer).await;
+    if let Some(run_id) = run_id {
+        // #314: finish on Ok and Err alike; a write failure must not mask
+        // the stage's own result, so it is only logged.
+        if let Err(e) = finish_collect_run(db, run_id, reviewer) {
+            tracing::warn!(run_id, "could not finish the collect run row: {e}");
+        }
+    }
+    result
+}
+
+/// The collection stage behind [`run_reporting_fetch`].
+///
+/// What: everything [`run_reporting_fetch`] documents, minus the run row.
+/// Sets `reviewer` to the reviewer pass's counts as soon as the pipeline
+/// returns, before any later bail, so the caller's row records them on error
+/// too. Left `None` when the pipeline itself errors: every `?` in
+/// [`CollectionPipeline::run`] precedes the reviewer pass.
+/// Test: `tests::a_collect_that_fails_still_writes_its_run_row`.
+async fn collect_stage(
+    config: Config,
+    db: &mut Database,
+    args: CollectArgs,
+    progress: &ProgressBus,
+    reviewer: &mut Option<ReviewerFaultCounts>,
 ) -> anyhow::Result<Vec<PerRepoFetch>> {
     let mut cfg = config;
 
@@ -176,6 +216,8 @@ pub async fn run_reporting_fetch(
         db
     };
     let mut stats = pipeline.run(target).await?;
+    // #314: captured before any bail below.
+    *reviewer = stats.reviewer_faults;
     // #190: `linear.sync_on_collect` (opt-in, D8f) adds the bulk Linear sync;
     // its failures join `stats.errors` under the #146 contract, so the
     // stage-failure check below sets the exit code. Off: no Linear call.
@@ -654,6 +696,96 @@ mod tests {
                 assert!(error.ends_with("(after 3 attempts)"), "{error}")
             }
             other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    /// `(finished_at, reviewer_pass_ran, failed_403, failed_404, failed_other)`
+    /// of every `collect_run_reviewer_faults` row, oldest first.
+    type RunRow = (Option<String>, i64, Option<i64>, Option<i64>, Option<i64>);
+
+    fn run_rows(db: &tga::core::db::Database) -> Vec<RunRow> {
+        let conn = db.connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT finished_at, reviewer_pass_ran, failed_403, failed_404, failed_other \
+                 FROM collect_run_reviewer_faults ORDER BY run_id",
+            )
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        rows
+    }
+
+    /// Why: #314 AC3 — the run row must be written when `tga collect` ends in
+    /// error, or the runs that dropped data are exactly the ones with no row.
+    /// What: the #5655 unopenable-repository config, which fails a stage and
+    /// returns `Err`. Asserts one finished row with no reviewer pass (NULL
+    /// counts), since this config has no GitHub provider.
+    /// Test: this test. Fails if the row is written only on `Ok`.
+    #[tokio::test]
+    async fn a_collect_that_fails_still_writes_its_run_row() {
+        use tga::core::config::RepositoryConfig;
+        let cfg = Config {
+            repositories: vec![RepositoryConfig {
+                path: "/definitely/does/not/exist/314".into(),
+                name: Some("ghost".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut db = tga::core::db::Database::open_in_memory().expect("db");
+        run_reporting_fetch(
+            cfg,
+            &mut db,
+            CollectArgs::default(),
+            &ProgressBus::disabled(),
+        )
+        .await
+        .expect_err("the stage failure still fails the run");
+        let rows = run_rows(&db);
+        assert_eq!(rows.len(), 1, "one row per invocation: {rows:?}");
+        let (finished, ran, f403, f404, other) = &rows[0];
+        assert!(finished.is_some(), "a failed run still finishes its row");
+        assert_eq!(*ran, 0, "no GitHub provider, no reviewer pass");
+        assert_eq!((*f403, *f404, *other), (None, None, None));
+    }
+
+    /// Why: #314 AC3 — every invocation gets its own row, including a clean
+    /// one; a dry run persists nothing, so it writes none.
+    /// What: two clean runs with no repositories, then a dry run. Asserts two
+    /// finished rows with NULL counts.
+    /// Test: this test.
+    #[tokio::test]
+    async fn each_clean_collect_writes_one_row_and_a_dry_run_writes_none() {
+        let mut db = tga::core::db::Database::open_in_memory().expect("db");
+        for _ in 0..2 {
+            run_reporting_fetch(
+                Config::default(),
+                &mut db,
+                CollectArgs::default(),
+                &ProgressBus::disabled(),
+            )
+            .await
+            .expect("an empty config collects cleanly");
+        }
+        let dry = CollectArgs {
+            dry_run: true,
+            ..Default::default()
+        };
+        run_reporting_fetch(Config::default(), &mut db, dry, &ProgressBus::disabled())
+            .await
+            .expect("dry run");
+        let rows = run_rows(&db);
+        assert_eq!(rows.len(), 2, "two real runs, no dry-run row: {rows:?}");
+        for (finished, ran, f403, f404, other) in &rows {
+            assert!(finished.is_some());
+            assert_eq!(*ran, 0);
+            assert_eq!((*f403, *f404, *other), (None, None, None));
         }
     }
 

@@ -30,6 +30,8 @@ pub mod ai_marker_config;
 pub mod ai_markers;
 pub mod azdo;
 pub mod bitbucket;
+// #314: `CollectionStats` and friends, split out of `collector`.
+pub mod collection_stats;
 pub mod collector;
 pub mod correlate;
 pub mod env_expand;

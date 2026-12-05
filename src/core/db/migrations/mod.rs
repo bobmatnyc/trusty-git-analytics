@@ -19,6 +19,10 @@ pub(crate) mod v21;
 #[cfg(test)]
 #[path = "v44_tests.rs"]
 mod v44_tests;
+// #314: migration v45 tests (`collect_run_reviewer_faults`).
+#[cfg(test)]
+#[path = "v45_tests.rs"]
+mod v45_tests;
 
 use rusqlite::Connection;
 use tracing::{debug, info};
@@ -298,6 +302,13 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 44,
         name: "fact_pm_effort_low_confidence",
         sql: include_str!("../sql/0044_fact_pm_effort_low_confidence.sql"),
+    },
+    // #314: one reviewer-fetch fault row per `tga collect`; additive, see
+    // the SQL file header.
+    Migration {
+        version: 45,
+        name: "collect_run_reviewer_faults",
+        sql: include_str!("../sql/0045_collect_run_reviewer_faults.sql"),
     },
 ];
 
