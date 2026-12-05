@@ -451,7 +451,9 @@ run's own result.
 | `failed_other` | INTEGER | yes | Every other failed reviewer fetch, including no HTTP status (fatal); NULL when the pass did not run |
 
 The counts are NULL when no reviewer pass ran (no GitHub provider, `fetch_pr_reviews`
-off, or the run failed before the pass) and 0 when it ran clean.
+off, the run failed before the pass, or the pass failed before it could fetch — its
+candidate query or client init) and 0 when it ran clean, including a pass that selected
+no pull request.
 
 ---
 

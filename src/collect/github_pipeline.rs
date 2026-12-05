@@ -128,7 +128,9 @@ pub(super) fn org_discovery_enabled(gh_cfg: &GithubConfig) -> bool {
 /// (identical to the previous implementation). A per-PR HTTP failure skips
 /// that PR, and the pass continues; at the end a 404 or (#314) a 403 is a
 /// counted warning and any other failure fails the reviewer stage (#146, see
-/// [`ingest_reviews`]). Sets `stats.reviewer_faults` (#314).
+/// [`ingest_reviews`]). Sets `stats.reviewer_faults` (#314) once the pass can
+/// fetch, or to 0 / 0 / 0 when it selects no PR; a failed candidate query or
+/// client init leaves it `None`.
 /// Test: `fetch_reviewers_concurrency_upserts_all`,
 /// `a_reviewer_fetch_404_is_a_counted_warning_not_a_stage_failure`,
 /// `a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure` in this
@@ -144,9 +146,6 @@ pub(super) async fn fetch_and_store_github_reviewers(
     stats: &mut CollectionStats,
     budget: &RunBudget,
 ) {
-    // #314: the pass ran, so the run row reads 0 / 0 / 0 rather than NULL
-    // even when nothing is selected or the pass fails before any fetch.
-    stats.reviewer_faults = Some(ReviewerFaultCounts::default());
     // #245: newest first, bounded by `review_fetch_max_prs`, and only PRs
     // never checked or updated since their last check. `--force-refresh-prs`
     // re-reads every GitHub PR.
@@ -163,6 +162,10 @@ pub(super) async fn fetch_and_store_github_reviewers(
     };
 
     if prs.is_empty() {
+        // #314: the pass ran clean with nothing to fetch: 0 / 0 / 0. A failed
+        // query or client init leaves the counts NULL; `ingest_reviews` sets
+        // them once the pass can fetch.
+        stats.reviewer_faults = Some(ReviewerFaultCounts::default());
         return;
     }
     info!(

@@ -56,7 +56,8 @@ pub fn begin_collect_run(db: &Database) -> Result<i64> {
 /// Stamp `finished_at` and the reviewer counts on run `run_id`.
 ///
 /// What: `reviewer = None` means no reviewer pass ran (no GitHub provider, or
-/// `fetch_pr_reviews` off, or the run failed before the pass): the counts stay
+/// `fetch_pr_reviews` off, the run failed before the pass, or the pass failed
+/// before it could fetch — candidate query or client init): the counts stay
 /// NULL and `reviewer_pass_ran` 0. `Some` sets `reviewer_pass_ran` to 1 and
 /// writes the three counts, zeros included.
 /// Test: `tests::finish_records_null_zero_or_the_counts`,

@@ -217,6 +217,39 @@ async fn a_reviewer_pass_with_no_candidates_counts_zero() {
     assert_eq!(stats.reviewer_faults, Some(ReviewerFaultCounts::default()));
 }
 
+/// Why: #314 AC3 — counts are 0 only when the pass ran clean. A pass that
+/// fails before it can fetch (here: the candidate query) must leave the
+/// counts NULL, or its row reads the same as a clean pass.
+/// What: drops `pull_requests` so `select_review_candidates` errors. Asserts
+/// one stage failure and `reviewer_faults` still `None`.
+/// Test: this test. Fails on 15830f5, which set 0 / 0 / 0 before the query.
+#[tokio::test]
+async fn a_failed_candidate_query_leaves_the_counts_unset() {
+    let mut db = Database::open_in_memory().expect("open db");
+    db.connection()
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE pull_requests;")
+        .expect("drop pull_requests");
+    let mut stats = CollectionStats::default();
+    super::fetch_and_store_github_reviewers(
+        &mut db,
+        &GithubConfig::default(),
+        false,
+        &mut stats,
+        &crate::collect::github::budget::RunBudget::default(),
+    )
+    .await;
+    assert_eq!(
+        stats.stage_failures().len(),
+        1,
+        "the failed query fails the stage: {:?}",
+        stats.errors
+    );
+    assert_eq!(
+        stats.reviewer_faults, None,
+        "a pass that never fetched records no counts"
+    );
+}
+
 /// Why: #314 AC2 — a status-less failure (`status: None`) must stay fatal
 /// through the real `ingest_reviews` path, not only in the tally.
 /// What: a PR whose stored slug has no `/` fails before any request is sent,

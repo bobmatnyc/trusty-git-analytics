@@ -18,8 +18,9 @@
 --     precision, `Z` suffix).
 --   * `reviewer_pass_ran` is 1 when the GitHub reviewer pass ran, else 0.
 --     The three counts are NULL when it did not run (no GitHub provider,
---     `fetch_pr_reviews` off, or the run failed before the pass) and 0 when
---     it ran clean.
+--     `fetch_pr_reviews` off, the run failed before the pass, or the pass
+--     failed before it could fetch: candidate query or client init) and 0
+--     when it ran clean, including a pass that selected no pull request.
 --   * `failed_403` and `failed_404` count fetches GitHub answered with that
 --     status (both non-fatal). `failed_other` counts every other failed fetch
 --     — 5xx after retries, 401, 410, transport and parse errors, and failures
