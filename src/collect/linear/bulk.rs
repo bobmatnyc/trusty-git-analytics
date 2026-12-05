@@ -21,7 +21,6 @@ use super::ratelimit;
 use super::sync;
 use crate::collect::errors::{CollectError, Result};
 use crate::collect::jira::retry::with_retry;
-use tracing::info;
 
 /// Issues requested per page. Fifty keeps one page of the full
 /// [`ISSUE_FIELDS`] selection, with its nested `labels` connection, well
@@ -151,8 +150,9 @@ impl LinearClient {
     /// a `reqwest::RequestBuilder` is single-use. A 429, 503 or RATELIMITED
     /// wait is [`ratelimit::throttle_wait`] (#300: `Retry-After`, else the
     /// `X-RateLimit-*-Reset` headers, capped), else the policy's own backoff,
-    /// and each one logs a warn line. A 2xx whose request window runs low
-    /// pauses for [`ratelimit::pace_delay`] before returning.
+    /// and each one logs a warn line. A 2xx pauses for
+    /// [`ratelimit::next_pause`] before returning: the budget left spread
+    /// over the time to its reset, within the client's run-wide pacing cap.
     /// Test: `ratelimited_400_is_retried_like_a_429`,
     /// `ratelimited_past_the_retry_policy_fails`, `other_400_is_not_retried`,
     /// `ratelimited_retry_waits_for_the_exhausted_window_reset`.
@@ -242,15 +242,10 @@ impl LinearClient {
                 )));
             }
         }
-        // #300 AC3: slow down while a request window runs low instead of
-        // bursting into a 429.
-        if let Some(pause) = ratelimit::pace_delay(&headers, now_ms) {
-            info!(
-                scope,
-                page,
-                pause_ms = pause.as_millis() as u64,
-                "Linear request budget low; pacing"
-            );
+        // #300: pace every success across the whole budget window (requests
+        // and complexity), within the run-wide cap, instead of bursting.
+        if let Some(pause) = ratelimit::next_pause(&headers, now_ms, &self.pace) {
+            ratelimit::log_pace(scope, page, pause);
             tokio::time::sleep(pause).await;
         }
         Ok(json["data"].take())

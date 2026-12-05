@@ -23,6 +23,7 @@ use trusty_common::credentials::scrub_secrets;
 pub use super::bulk::LinearIssuesPage;
 pub use super::issue::LinearIssue;
 use super::issue::{parse_issue_node, ISSUE_FIELDS};
+use super::ratelimit::PaceBudget;
 pub use super::store::store_linear_issues;
 use super::workspace::{ensure_read_only, WorkspaceGuard};
 use crate::collect::errors::{CollectError, Result};
@@ -68,6 +69,9 @@ pub struct LinearClient {
     /// Whole-run backoff allowance shared by every bulk-page request this
     /// client makes. See [`crate::collect::jira::retry::RetryBudget`].
     pub(super) budget: RetryBudget,
+    /// #300: run-wide cap on the pauses bulk requests take to pace under
+    /// Linear's budget. See [`super::ratelimit::PaceBudget`].
+    pub(super) pace: PaceBudget,
     /// #272: the `linear.workspace` guard, checked before every request;
     /// `None` when the key is unset.
     pub(super) guard: Option<Arc<WorkspaceGuard>>,
@@ -129,6 +133,7 @@ impl LinearClient {
             endpoint: LINEAR_GRAPHQL_URL.to_string(),
             retry,
             budget,
+            pace: PaceBudget::default(),
             // #272: one guard per client, so one org query per run.
             guard: WorkspaceGuard::from_config(config.workspace.as_deref()),
         })
@@ -722,6 +727,7 @@ mod tests {
             endpoint: PROBE_ENDPOINT.to_string(),
             retry,
             budget,
+            pace: PaceBudget::default(),
             guard: None,
         }
     }

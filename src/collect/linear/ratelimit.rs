@@ -5,19 +5,22 @@
 //! log said which limit was hit. Bulk walks also sent at full speed until
 //! the server refused them.
 //! What: pure functions over response headers: the wait before a retry
-//! ([`throttle_wait`]), the pause between paced requests ([`pace_delay`]),
-//! and the warn line a throttle writes ([`log_throttle`]). Header names are
+//! ([`throttle_wait`]), the pause between paced requests ([`pace_delay`],
+//! charged to a run-wide [`PaceBudget`] by [`next_pause`]), and the warn
+//! line a throttle writes ([`log_throttle`]). Header names are
 //! the ones Linear documents (<https://linear.app/developers/rate-limiting>):
 //! `Retry-After` (seconds) and `X-RateLimit-{Requests,Complexity,
 //! Endpoint-Requests}-{Remaining,Reset}`, the reset in UTC epoch ms.
 //! Test: `ratelimit_tests.rs`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::header::HeaderMap;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 use crate::collect::errors::CollectError;
+use crate::collect::jira::retry::{RetryBudget, RetryPolicy};
 
 /// Longest single wait taken from Linear's headers.
 ///
@@ -26,11 +29,45 @@ use crate::collect::errors::CollectError;
 /// [`crate::collect::jira::retry::RetryBudget`] still bounds the total.
 pub(super) const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(3600);
 
-/// Requests left in a window at or below which the sender paces.
-pub(super) const PACE_LOW_WATER: i64 = 100;
-
-/// Longest pause between two paced requests.
+/// Longest pause between two paced requests (the per-call cap).
+///
+/// A near-empty window an hour from its reset would otherwise ask for one
+/// request per tens of minutes; past a minute the 429 path, which waits for
+/// the reset itself, is the better tool.
 pub(super) const MAX_PACE_DELAY: Duration = Duration::from_secs(60);
+
+/// Most pacing time one [`PaceBudget`] grants over a whole run.
+///
+/// One full Linear window (an hour). A run that has already slowed down for
+/// a whole window stops pacing and lets the 429 path, bounded by the
+/// client's [`RetryBudget`], take over, so pacing cannot stretch a run
+/// without limit.
+pub(super) const MAX_TOTAL_PACE: Duration = Duration::from_secs(3600);
+
+/// Pauses at or above this are logged at info; shorter ones at debug.
+///
+/// Under [`pace_delay`] a healthy window paces every request by well under
+/// a second; logging each of those at info would flood the run log.
+pub(super) const PACE_INFO_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// Complexity points one request is assumed to cost when the complexity
+/// window is paced.
+///
+/// A response does not say what the next query will cost, so the
+/// complexity window's points left are read as requests left at this
+/// rate. 600 is Linear's documented API-key complexity limit (3,000,000
+/// points/hour) over its request limit (5,000 requests/hour): the average
+/// cost at which both windows run out together. Queries cheaper than that
+/// leave the requests window as the tighter one; dearer ones drain points
+/// faster, and the complexity window then sets the pause.
+pub(super) const COMPLEXITY_POINTS_PER_REQUEST: i64 = 600;
+
+/// The windows [`pace_delay`] spreads, with the units one request spends.
+const PACED_WINDOWS: [(&str, i64); 3] = [
+    ("requests", 1),
+    ("endpoint-requests", 1),
+    ("complexity", COMPLEXITY_POINTS_PER_REQUEST),
+];
 
 /// Longest header value or GraphQL code a log line carries.
 const MAX_LOGGED_VALUE_CHARS: usize = 64;
@@ -91,34 +128,116 @@ pub(super) fn throttled_error(
     }
 }
 
-/// The pause before the next request when a request window runs low.
+/// The pause before the next request that spreads the budget left over
+/// the time to its reset.
 ///
-/// Why: #300 AC3 — a bulk walk should slow down before Linear refuses it,
-/// not burst into a 429.
-/// What: for the `requests` and `endpoint-requests` windows whose
-/// `Remaining` is at most [`PACE_LOW_WATER`], the time to the window's
-/// `Reset` divided by `Remaining + 1`, so the requests left spread over
-/// the window. The longest such pause, capped at [`MAX_PACE_DELAY`].
-/// `None` when no window is low, the headers are absent, or the reset has
-/// passed.
+/// Why: #300 criterion 3 — a bulk walk must pace under the reported budget
+/// instead of bursting. Pacing only below 100 requests left let the first
+/// ~4,900 of 5,000 requests out at full speed, and the complexity window
+/// was never read.
+/// What: for each window in [`PACED_WINDOWS`] with both `Remaining` and
+/// `Reset` headers, the requests left (`Remaining`, divided by
+/// [`COMPLEXITY_POINTS_PER_REQUEST`] for the complexity window) give the
+/// pause `time to reset / (requests left + 1)`. This applies at every
+/// `Remaining` level, so a full window paces lightly and a low one heavily.
+/// The longest pause wins, capped at [`MAX_PACE_DELAY`]. `None` when no
+/// window has both headers, every reset has passed, or the pause rounds to
+/// zero.
 /// Test: `pace_delay_spreads_the_requests_left_over_the_window`,
-/// `pace_delay_takes_the_tighter_request_window`.
+/// `pace_delay_takes_the_tighter_request_window`,
+/// `pace_delay_paces_an_ample_budget_with_a_near_reset`,
+/// `pace_delay_takes_a_tighter_complexity_window`.
 pub(super) fn pace_delay(headers: &HeaderMap, now_ms: i64) -> Option<Duration> {
-    ["requests", "endpoint-requests"]
+    PACED_WINDOWS
         .into_iter()
-        .filter_map(|w| {
+        .filter_map(|(w, units_per_request)| {
             let remaining = header_i64(headers, &format!("x-ratelimit-{w}-remaining"))?;
-            if remaining > PACE_LOW_WATER {
-                return None;
-            }
             let reset = header_i64(headers, &format!("x-ratelimit-{w}-reset"))?;
             let until_reset = u64::try_from(reset.saturating_sub(now_ms)).ok()?;
-            let slots = u64::try_from(remaining.max(0)).unwrap_or(0) + 1;
-            Some(until_reset / slots)
+            // #300: pace at every level, not only below a low-water mark.
+            let requests_left = u64::try_from(remaining.max(0) / units_per_request).unwrap_or(0);
+            Some(until_reset / (requests_left + 1))
         })
         .max()
         .filter(|ms| *ms > 0)
         .map(|ms| Duration::from_millis(ms).min(MAX_PACE_DELAY))
+}
+
+/// Run-wide allowance of pacing time.
+///
+/// Why: #300 — per-request pauses are bounded by [`MAX_PACE_DELAY`], but a
+/// long walk could still add them up to hours. One budget per client bounds
+/// the total.
+/// What: a [`RetryBudget`] holding the cap, plus a flag so the warn line
+/// that says the budget is spent is written once.
+/// Test: `the_run_wide_pace_budget_stops_further_pauses`.
+#[derive(Debug)]
+pub(super) struct PaceBudget {
+    left: RetryBudget,
+    spent_logged: AtomicBool,
+}
+
+impl PaceBudget {
+    /// A budget granting at most `cap` of pacing in total.
+    pub(super) fn new(cap: Duration) -> Self {
+        let policy = RetryPolicy {
+            max_total_delay: cap,
+            ..RetryPolicy::default()
+        };
+        Self {
+            left: RetryBudget::new(&policy),
+            spent_logged: AtomicBool::new(false),
+        }
+    }
+
+    /// Grant up to `want`, clamped to what is left; `None` once spent, with
+    /// one warn line the first time.
+    fn grant(&self, want: Duration) -> Option<Duration> {
+        let granted = self.left.take(want);
+        if granted.is_none() && !self.spent_logged.swap(true, Ordering::Relaxed) {
+            warn!(
+                cap_secs = MAX_TOTAL_PACE.as_secs(),
+                "Linear pacing budget spent; further requests are not paced"
+            );
+        }
+        granted
+    }
+}
+
+impl Default for PaceBudget {
+    /// A budget holding [`MAX_TOTAL_PACE`].
+    fn default() -> Self {
+        Self::new(MAX_TOTAL_PACE)
+    }
+}
+
+/// The pause to take before the next bulk request, charged to `budget`.
+///
+/// Why: #300 criterion 3 — the bulk sender needs one call that both paces
+/// and respects the run-wide cap.
+/// What: [`pace_delay`], clamped by [`PaceBudget`]; `None` when there is no
+/// pause to take or the budget is spent. A `None` pace charges nothing.
+/// Test: `the_run_wide_pace_budget_stops_further_pauses`,
+/// `no_rate_limit_headers_means_no_pause_and_no_budget_spent`.
+pub(super) fn next_pause(
+    headers: &HeaderMap,
+    now_ms: i64,
+    budget: &PaceBudget,
+) -> Option<Duration> {
+    pace_delay(headers, now_ms)
+        .and_then(|want| budget.grant(want))
+        .filter(|pause| !pause.is_zero())
+}
+
+/// Log a pacing pause: info at or above [`PACE_INFO_THRESHOLD`], debug
+/// below it. Carries only the scope, page and pause.
+pub(super) fn log_pace(scope: &str, page: usize, pause: Duration) {
+    let pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
+    if pause >= PACE_INFO_THRESHOLD {
+        info!(scope, page, pause_ms, "Linear request budget low; pacing");
+    } else {
+        debug!(scope, page, pause_ms, "Linear pacing");
+    }
 }
 
 /// `Retry-After` in whole seconds, when present and parseable.
