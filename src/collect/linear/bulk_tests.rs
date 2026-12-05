@@ -332,7 +332,7 @@ fn paced_page(reset_in_ms: i64) -> ResponseTemplate {
 async fn a_success_with_rate_limit_headers_paces_before_returning() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(paced_page(400))
+        .respond_with(paced_page(2_000))
         .mount(&server)
         .await;
     let started = std::time::Instant::now();
@@ -342,7 +342,7 @@ async fn a_success_with_rate_limit_headers_paces_before_returning() {
         .expect("page fetched");
     let waited = started.elapsed();
     assert!(
-        waited >= std::time::Duration::from_millis(300),
+        waited >= std::time::Duration::from_millis(1_500),
         "post_bulk did not pace: {waited:?}"
     );
     assert!(
