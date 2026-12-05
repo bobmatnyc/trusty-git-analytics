@@ -13,11 +13,10 @@
 //! this crate and the escape hatch; a stale or empty `dist/` is never embedded
 //! silently.
 //!
-//! NOTE: the block between the CANONICAL BLOCK markers is byte-identical across
-//! all four Tauri crates — this one, `crates/trusty-agents/ui/src-tauri`,
-//! `crates/trusty-code-gui`, and `crates/trusty-mpm-gui`;
-//! `scripts/check_buildrs_sync.sh` asserts it. Two of the four are edition
-//! 2021, which is why the block uses no let-chains.
+//! NOTE: the block between the CANONICAL BLOCK markers was copied from the
+//! trusty-tools Tauri crates. This repo holds its own copy and has no in-repo
+//! sync check (#317): trusty-tools' `scripts/check_buildrs_sync.sh` covers
+//! only its own crates. The block still uses no let-chains, as in the source.
 //!
 //! Test: `cargo check -p trusty-audit-ui` on a tree with no
 //! `crates/trusty-audit/ui/dist`, and the same command with `SKIP_UI_BUILD=1`.
@@ -60,6 +59,12 @@ fn main() {
     // and cargo's staleness reference is `invoked.timestamp`, stamped BEFORE
     // the script runs — so declaring it makes the script dirty its own
     // fingerprint and re-run the pnpm build on every `cargo check`.
+
+    // #317: a placeholder-only build must re-run when `dist` is deleted while
+    // `target/` survives, or `generate_context!` panics on a missing frontendDist.
+    if std::env::var("SKIP_UI_BUILD").as_deref() == Ok("1") {
+        println!("cargo:rerun-if-changed=../dist/index.html");
+    }
 
     // #4699: build the bundle before tauri_build, so a broken UI fails here
     // rather than as an opaque proc-macro panic in src/main.rs.
