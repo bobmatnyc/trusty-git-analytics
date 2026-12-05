@@ -17,8 +17,8 @@
 use chrono::{DateTime, Utc};
 
 use tga::core::db::{
-    load_effort_candidates, prune_non_meaningful_effort, summarize_effort, upsert_pm_effort,
-    CheckpointMode, Database, PmEffortRow,
+    count_low_confidence, load_effort_candidates, prune_non_meaningful_effort, summarize_effort,
+    upsert_pm_effort, CheckpointMode, Database, PmEffortRow,
 };
 use tga::core::pm_effort::{self, EffortCounts, PmEffortInput};
 use tga::core::pm_work::extract as work_extract;
@@ -166,6 +166,11 @@ fn report(db: &mut Database, written: usize, pruned: usize, empty: bool) -> anyh
         "  deferred (inside the {}-day recency floor): {deferred}",
         pm_effort::thresholds::RECENCY_FLOOR_DAYS
     );
+    // #310: scored without story points or a description; filterable on
+    // `fact_pm_effort.low_confidence = 1`.
+    let low_confidence = count_low_confidence(db.connection())
+        .map_err(|e| anyhow::anyhow!("pm-effort low-confidence count failed: {e}"))?;
+    println!("  low confidence (no story points or no description): {low_confidence}");
     if empty {
         println!(
             "  no meaningful tickets found — run `tga backfill pm-work` first: \

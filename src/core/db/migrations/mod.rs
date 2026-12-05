@@ -15,6 +15,10 @@
 mod v17;
 mod v20;
 pub(crate) mod v21;
+// #310: migration v44 tests, kept out of this already long file.
+#[cfg(test)]
+#[path = "v44_tests.rs"]
+mod v44_tests;
 
 use rusqlite::Connection;
 use tracing::{debug, info};
@@ -287,6 +291,13 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 43,
         name: "work_items_reporter_account_type",
         sql: include_str!("../sql/0043_work_items_reporter_account_type.sql"),
+    },
+    // #310: low-confidence flag on `fact_pm_effort`; additive, see the SQL
+    // file header.
+    Migration {
+        version: 44,
+        name: "fact_pm_effort_low_confidence",
+        sql: include_str!("../sql/0044_fact_pm_effort_low_confidence.sql"),
     },
 ];
 

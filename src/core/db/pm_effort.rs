@@ -213,6 +213,8 @@ fn counts_by_ticket(conn: &Connection, table: &'static str) -> Result<HashMap<St
 ///
 /// A deferred ticket stores NULL in both `effort_score` and `effort_bucket`,
 /// never a zero: see the `score_status` column's rationale in the migration.
+/// `low_confidence` is written from
+/// [`PmEffortScore::is_low_confidence`] as 0 or 1 (#310, migration v44).
 ///
 /// Test: `backfill_pm_effort_is_idempotent`,
 /// `a_recent_epic_is_recorded_as_deferred_not_scored_zero`.
@@ -228,8 +230,8 @@ pub fn upsert_pm_effort(conn: &Connection, row: &PmEffortRow) -> Result<()> {
          (work_item_id, work_item_source, pm_name, week_key, effort_score, effort_bucket, \
           score_status, epic_children_count, description_word_count, comment_count, \
           transition_count, story_points, inputs_present, age_days_at_score, \
-          formula_version, computed_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+          formula_version, computed_at, low_confidence) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             row.work_item_id,
             row.work_item_source,
@@ -247,6 +249,8 @@ pub fn upsert_pm_effort(conn: &Connection, row: &PmEffortRow) -> Result<()> {
             row.age_days,
             pm_effort::FORMULA_VERSION,
             computed_at,
+            // #310: persist the low-confidence flag so reports can filter.
+            row.score.is_low_confidence(),
         ],
     )
     .map_err(TgaError::from)?;
@@ -336,4 +340,25 @@ pub fn summarize_effort(conn: &Connection) -> Result<(i64, Vec<(EffortBucket, i6
         .map(|b| (b, by_bucket.get(&b).copied().unwrap_or(0)))
         .collect();
     Ok((deferred, ordered))
+}
+
+/// Count scored `fact_pm_effort` rows flagged low-confidence.
+///
+/// Why: #310 — a report must be able to say how many scores were built
+/// without story points or without a description before it filters them.
+/// What: `COUNT(*)` of rows with `low_confidence = 1`. A NULL flag (a row an
+/// older binary wrote) is not counted; the next backfill fills it in.
+/// Test: `a_synced_ticket_without_story_points_is_scored_and_flagged_low_confidence` in
+/// `commands/backfill/jira_pm_effort_tests.rs`.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] if the query fails.
+pub fn count_low_confidence(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM fact_pm_effort WHERE low_confidence = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(TgaError::from)
 }

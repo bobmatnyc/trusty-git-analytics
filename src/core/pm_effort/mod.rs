@@ -34,6 +34,10 @@
 //! Every persisted row records [`FORMULA_VERSION`]. The numbers in
 //! [`thresholds`] are v1 constants: a retune ships as a NEW version string,
 //! never as an edit of the values there.
+//!
+//! The low-confidence flag ([`PmEffortScore::is_low_confidence`], #310) is
+//! not a retune: it reads which terms fired and changes no weight, threshold
+//! or score, so it ships under the same version.
 
 pub mod extract;
 
@@ -363,6 +367,29 @@ pub struct PmEffortScore {
     pub effort_bucket: Option<EffortBucket>,
     /// Which terms contributed. All false for a deferred ticket.
     pub inputs_present: InputsPresent,
+}
+
+impl PmEffortScore {
+    /// Whether this score was built without story points or without a
+    /// description.
+    ///
+    /// Why: #310 (owner ruling, cto-reports #408 Q6 option A) — a ticket
+    /// with no story points or no description is scored from the signals it
+    /// has, not deferred, but reports must be able to filter such scores out.
+    /// What: true exactly when the ticket was scored AND its story-point
+    /// term or its description term did not fire. A deferred ticket carries
+    /// no score, so it is never low-confidence. Derived from
+    /// [`Self::inputs_present`] alone, so the score itself is untouched and
+    /// [`FORMULA_VERSION`] does not change. Persisted to
+    /// `fact_pm_effort.low_confidence`.
+    /// Test: `a_ticket_without_story_points_is_scored_and_flagged_low_confidence`,
+    /// `a_fully_specified_ticket_keeps_its_score_and_is_not_low_confidence`,
+    /// `a_deferred_ticket_is_never_low_confidence`.
+    #[must_use]
+    pub fn is_low_confidence(&self) -> bool {
+        self.status == ScoreStatus::Scored
+            && !(self.inputs_present.story_points && self.inputs_present.description)
+    }
 }
 
 /// Whether `item_type` names a ticket type whose complexity accrues after

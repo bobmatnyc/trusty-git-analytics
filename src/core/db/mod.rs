@@ -65,9 +65,10 @@ pub use linear_facts::{
     set_linear_fields_version, LinearSyncCursor,
 };
 // #3915: PM effort tier.
+// #310: `count_low_confidence` reads the low-confidence flag.
 pub use pm_effort::{
-    load_effort_candidates, prune_non_meaningful_effort, summarize_effort, upsert_pm_effort,
-    PmEffortCandidate, PmEffortRow,
+    count_low_confidence, load_effort_candidates, prune_non_meaningful_effort, summarize_effort,
+    upsert_pm_effort, PmEffortCandidate, PmEffortRow,
 };
 // #3916: PM work meaningfulness tier.
 pub use pm_work::{load_candidates, summarize, upsert_pm_work, PmWorkCandidate, PmWorkRow};

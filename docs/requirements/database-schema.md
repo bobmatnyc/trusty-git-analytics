@@ -940,6 +940,7 @@ stopped being meaningful. `tga backfill pm-work` must therefore run first.
 | `age_days_at_score` | INTEGER | yes | Ticket age in days when scored; NULL when the creation date is unknown |
 | `formula_version` | TEXT | no | Weight set that produced the score; `pm-effort-1` for v1 |
 | `computed_at` | INTEGER | no | Unix timestamp (seconds) of the write |
+| `low_confidence` | INTEGER | yes | 1 when `SCORED` without story points or without a description, else 0; NULL on a row an older binary wrote (migration `0044_fact_pm_effort_low_confidence.sql`, #310) |
 
 **Indexes**: INDEX(`effort_bucket`), INDEX(`score_status`),
 INDEX(`pm_name`, `week_key`).
@@ -956,6 +957,11 @@ NULL across four per-project custom-field IDs on the source JIRA instance, so
 its term is simply dropped when absent and the other four still produce a
 score. `inputs_present` names which terms fired, so a consumer can compare
 like with like.
+
+**Low confidence (#310).** A ticket with no story points or no description is
+scored from its other terms, never deferred, and stores `low_confidence = 1`.
+Reports exclude such scores with `low_confidence = 0`. The flag changes no
+score and no `formula_version`.
 
 **Scale separation.** `effort_score` here is counted in PM complexity points
 and `fact_commit_effort.effort_score` in commit effort points. The overlapping
@@ -1031,6 +1037,7 @@ Migrations live in `src/core/db/sql/` and are registered in
 | 40 | `0040_notion_activity.sql` | `fact_notion_activity` and `notion_sync_cursor` tables (#252) |
 | 41 | `0041_linear_attachments_pr_links.sql` | `linear_issue_attachments` and `pr_work_items` tables (#272) |
 | 42 | `0042_linear_closed_weekly.sql` | `fact_linear_closed_weekly` table (#272) |
+| 44 | `0044_fact_pm_effort_low_confidence.sql` | `low_confidence` column on `fact_pm_effort` (#310) |
 
 Migrations 17 and 21 carry a `PRAGMA table_info` pre-flight guard, because a pre-release
 build may already have added their columns and SQLite has no
@@ -1039,4 +1046,4 @@ module — `v17.rs` and `v21.rs` — so their `.sql` files are read as reference
 executed. Migration 21's registry entry carries an empty `sql` string to make that
 explicit.
 
-Future migrations continue from `0043_*.sql`. Rows 28–35 and 39 are not yet listed here; each SQL file's header describes it.
+Future migrations continue from `0045_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.

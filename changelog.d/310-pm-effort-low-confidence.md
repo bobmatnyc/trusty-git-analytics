@@ -1,0 +1,2 @@
+Added
+- `fact_pm_effort.low_confidence` (migration v44): 1 when a ticket was scored without story points or without a description, 0 otherwise. Such tickets were already scored from their other signals (transitions, comments, children); the flag lets reports filter them. Existing rows are flagged from their stored `inputs_present` during the migration. No score, bucket or `formula_version` changes. `tga backfill pm-effort` prints the low-confidence count (#310).
