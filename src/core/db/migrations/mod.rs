@@ -19,6 +19,10 @@ pub(crate) mod v21;
 #[cfg(test)]
 #[path = "v44_tests.rs"]
 mod v44_tests;
+// #314: migration v45 tests (`collect_run_reviewer_faults`).
+#[cfg(test)]
+#[path = "v45_tests.rs"]
+mod v45_tests;
 
 use rusqlite::Connection;
 use tracing::{debug, info};

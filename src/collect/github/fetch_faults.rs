@@ -139,3 +139,8 @@ fn listed(items: impl ExactSizeIterator<Item = String>) -> String {
     }
     s
 }
+
+// #314: the reviewer pass's 403 policy and the per-run counts.
+#[cfg(test)]
+#[path = "fetch_faults_tests.rs"]
+mod tests;

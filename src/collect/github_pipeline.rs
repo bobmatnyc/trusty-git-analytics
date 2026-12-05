@@ -387,6 +387,11 @@ mod discovery_tests;
 #[path = "github_pipeline_review_select_tests.rs"]
 mod review_select_tests;
 
+// #314: 403 non-fatal, every other arm fatal, and the run-row counts.
+#[cfg(test)]
+#[path = "github_pipeline_reviewer_fault_tests.rs"]
+mod reviewer_fault_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,15 +661,16 @@ mod tests {
         }
     }
 
-    /// Why: #146 (D28) — a field run dropped 20,916 HTTP 403 reviewer fetches
-    /// as per-PR warnings and still reported success. A 403 must skip that
-    /// PR, keep the pass going, and fail the reviewer stage once.
+    /// Why: #314 (owner ruling: 403 non-fatal) — a reviewer 403 (token scope
+    /// or SAML SSO) failed every unattended `tga collect`. It must skip that
+    /// PR, keep the pass going, name the PR in one warning, and leave the run
+    /// at exit 0. #146's "not silent" half still holds: it is counted.
     /// What: PRs answer 200, plain 403 (no rate-limit headers), 200. Asserts
-    /// the PR after the 403 was still stored (no abort), and exactly one stage
-    /// failure names the PR and its status code.
-    /// Test: this test itself. Catches "403 only warns" and "abort on 403".
+    /// the PR after the 403 was still stored (no abort), no stage failed,
+    /// exactly one warning names the PR, and the run counts one 403.
+    /// Test: this test itself. Pre-#314 the 403 failed the stage.
     #[tokio::test]
-    async fn a_reviewer_fetch_403_fails_the_stage_once() {
+    async fn a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure() {
         let (stats, rows) = ingest_against(&[
             ("acme/widgets", 1, 200),
             ("acme/widgets", 2, 403),
@@ -673,18 +679,61 @@ mod tests {
         .await;
 
         assert_eq!(rows, 2, "PRs 1 and 4 must store their reviewers");
-        let failures = stats.stage_failures();
-        assert_eq!(
-            failures.len(),
-            1,
-            "a 403 must fail the reviewer stage exactly once; got: {:?}",
+        assert!(
+            stats.stage_failures().is_empty(),
+            "a reviewer 403 must not fail the stage; got: {:?}",
             stats.errors
         );
-        assert_eq!(stats.errors.len(), 1, "no extra faults: {:?}", stats.errors);
-        let msg = &failures[0].message;
-        for needle in ["1 of 3", "HTTP 403: 1", "acme/widgets#2 (HTTP 403)"] {
+        assert_eq!(stats.errors.len(), 1, "one warning: {:?}", stats.errors);
+        let msg = &stats.errors[0].message;
+        for needle in ["1 of 3", "HTTP 403", "acme/widgets#2"] {
             assert!(msg.contains(needle), "missing `{needle}` in: {msg}");
         }
+        assert_eq!(
+            stats.reviewer_faults,
+            Some(crate::core::db::ReviewerFaultCounts {
+                failed_403: 1,
+                failed_404: 0,
+                failed_other: 0,
+            })
+        );
+    }
+
+    /// Why: #314 AC2 — only 403 is demoted; a 5xx after retries and a 401
+    /// must still fail the reviewer stage once, and count as `failed_other`.
+    /// What: PRs answer 200, 500, 401, 200. Asserts the PR after them still
+    /// stored, exactly one stage failure naming both, and counts 0 / 0 / 2.
+    /// Test: this test itself. Catches a demotion that widens past 403.
+    #[tokio::test]
+    async fn a_reviewer_fetch_5xx_or_401_still_fails_the_stage_once() {
+        let (stats, rows) = ingest_against(&[
+            ("acme/widgets", 1, 200),
+            ("acme/widgets", 2, 500),
+            ("acme/widgets", 3, 401),
+            ("acme/widgets", 4, 200),
+        ])
+        .await;
+
+        assert_eq!(rows, 2, "PRs 1 and 4 must store their reviewers");
+        let failures = stats.stage_failures();
+        assert_eq!(failures.len(), 1, "one stage failure: {:?}", stats.errors);
+        assert_eq!(stats.errors.len(), 1, "no extra faults: {:?}", stats.errors);
+        let msg = &failures[0].message;
+        for needle in [
+            "2 of 4",
+            "acme/widgets#2 (HTTP 500)",
+            "acme/widgets#3 (HTTP 401)",
+        ] {
+            assert!(msg.contains(needle), "missing `{needle}` in: {msg}");
+        }
+        assert_eq!(
+            stats.reviewer_faults,
+            Some(crate::core::db::ReviewerFaultCounts {
+                failed_403: 0,
+                failed_404: 0,
+                failed_other: 2,
+            })
+        );
     }
 
     /// Why: a `review_fetch_concurrency` value of 0 must be clamped to 1

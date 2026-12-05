@@ -657,6 +657,96 @@ mod tests {
         }
     }
 
+    /// `(finished_at, reviewer_pass_ran, failed_403, failed_404, failed_other)`
+    /// of every `collect_run_reviewer_faults` row, oldest first.
+    type RunRow = (Option<String>, i64, Option<i64>, Option<i64>, Option<i64>);
+
+    fn run_rows(db: &tga::core::db::Database) -> Vec<RunRow> {
+        let conn = db.connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT finished_at, reviewer_pass_ran, failed_403, failed_404, failed_other \
+                 FROM collect_run_reviewer_faults ORDER BY run_id",
+            )
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        rows
+    }
+
+    /// Why: #314 AC3 — the run row must be written when `tga collect` ends in
+    /// error, or the runs that dropped data are exactly the ones with no row.
+    /// What: the #5655 unopenable-repository config, which fails a stage and
+    /// returns `Err`. Asserts one finished row with no reviewer pass (NULL
+    /// counts), since this config has no GitHub provider.
+    /// Test: this test. Fails if the row is written only on `Ok`.
+    #[tokio::test]
+    async fn a_collect_that_fails_still_writes_its_run_row() {
+        use tga::core::config::RepositoryConfig;
+        let cfg = Config {
+            repositories: vec![RepositoryConfig {
+                path: "/definitely/does/not/exist/314".into(),
+                name: Some("ghost".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut db = tga::core::db::Database::open_in_memory().expect("db");
+        run_reporting_fetch(
+            cfg,
+            &mut db,
+            CollectArgs::default(),
+            &ProgressBus::disabled(),
+        )
+        .await
+        .expect_err("the stage failure still fails the run");
+        let rows = run_rows(&db);
+        assert_eq!(rows.len(), 1, "one row per invocation: {rows:?}");
+        let (finished, ran, f403, f404, other) = &rows[0];
+        assert!(finished.is_some(), "a failed run still finishes its row");
+        assert_eq!(*ran, 0, "no GitHub provider, no reviewer pass");
+        assert_eq!((*f403, *f404, *other), (None, None, None));
+    }
+
+    /// Why: #314 AC3 — every invocation gets its own row, including a clean
+    /// one; a dry run persists nothing, so it writes none.
+    /// What: two clean runs with no repositories, then a dry run. Asserts two
+    /// finished rows with NULL counts.
+    /// Test: this test.
+    #[tokio::test]
+    async fn each_clean_collect_writes_one_row_and_a_dry_run_writes_none() {
+        let mut db = tga::core::db::Database::open_in_memory().expect("db");
+        for _ in 0..2 {
+            run_reporting_fetch(
+                Config::default(),
+                &mut db,
+                CollectArgs::default(),
+                &ProgressBus::disabled(),
+            )
+            .await
+            .expect("an empty config collects cleanly");
+        }
+        let dry = CollectArgs {
+            dry_run: true,
+            ..Default::default()
+        };
+        run_reporting_fetch(Config::default(), &mut db, dry, &ProgressBus::disabled())
+            .await
+            .expect("dry run");
+        let rows = run_rows(&db);
+        assert_eq!(rows.len(), 2, "two real runs, no dry-run row: {rows:?}");
+        for (finished, ran, f403, f404, other) in &rows {
+            assert!(finished.is_some());
+            assert_eq!(*ran, 0);
+            assert_eq!((*f403, *f404, *other), (None, None, None));
+        }
+    }
+
     /// #262: the summary header carries "N retried" only when a retry happened.
     #[test]
     fn retried_suffix_counts_retried_repos() {

@@ -38,6 +38,8 @@ use crate::core::config::expand_path;
 use crate::core::errors::{Result, TgaError};
 
 pub mod azdo_iterations;
+// #314: one `collect_run_reviewer_faults` row per `tga collect` invocation.
+pub mod collect_run_faults;
 pub mod collection_runs;
 // #111: path / PR-title / issue-type joins for `eval sample` and `llm.context`.
 pub(crate) mod commit_context;
@@ -50,6 +52,7 @@ pub mod pm_work;
 pub mod work_items;
 
 pub use azdo_iterations::{list_iterations, upsert_iteration};
+pub use collect_run_faults::{begin_collect_run, finish_collect_run, ReviewerFaultCounts};
 pub use collection_runs::{is_week_collected, record_collection_run, repo_count_for_week};
 pub use correlation::{
     correlation_counts, correlation_rows, CorrelationCounts, CorrelationFilter, CorrelationRow,
