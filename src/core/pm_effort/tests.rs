@@ -429,6 +429,66 @@ fn unparseable_payload_yields_no_fields() {
     }
 }
 
+// --- low confidence (#310) ---------------------------------------------------
+
+/// The ticket of `missing_story_points_degrade_rather_than_zero_the_score`:
+/// every term fires, including story points.
+fn fully_specified() -> PmEffortInput<'static> {
+    PmEffortInput {
+        item_type: "Story",
+        age_days: Some(365),
+        counts: EffortCounts {
+            epic_children: 2,
+            description_words: 160,
+            comments: 3,
+            transitions: 2,
+            story_points: Some(5.0),
+        },
+    }
+}
+
+/// #310: a ticket missing story points, a description, or both is scored
+/// from the terms it has (not deferred) and flagged low-confidence.
+#[test]
+fn a_ticket_without_story_points_is_scored_and_flagged_low_confidence() {
+    let mut no_points = fully_specified();
+    no_points.counts.story_points = None;
+    let mut no_description = fully_specified();
+    no_description.counts.description_words = 0;
+    let mut neither = fully_specified();
+    neither.counts.story_points = None;
+    neither.counts.description_words = 0;
+
+    // 1.0 + 4.0 children + 4.0 description + 2.4 comments + 1.0 transitions
+    // + 2.0 story points, less whichever terms are missing.
+    for (input, expected) in [(no_points, 12.4), (no_description, 10.4), (neither, 8.4)] {
+        let verdict = score(&input);
+        assert_eq!(verdict.status, ScoreStatus::Scored, "never deferred");
+        assert_eq!(verdict.effort_score, Some(expected));
+        assert!(verdict.is_low_confidence(), "{:?}", input.counts);
+    }
+}
+
+/// #310: a ticket with story points and a description keeps its pre-#310
+/// score exactly and is not flagged.
+#[test]
+fn a_fully_specified_ticket_keeps_its_score_and_is_not_low_confidence() {
+    let verdict = score(&fully_specified());
+    assert_eq!(verdict.effort_score, Some(14.4));
+    assert_eq!(verdict.effort_bucket, Some(EffortBucket::Low));
+    assert!(!verdict.is_low_confidence());
+}
+
+/// A deferred ticket has no score, so there is no confidence to qualify.
+#[test]
+fn a_deferred_ticket_is_never_low_confidence() {
+    let mut input = bare("Epic");
+    input.age_days = Some(1);
+    let verdict = score(&input);
+    assert_eq!(verdict.status, ScoreStatus::DeferredRecent);
+    assert!(!verdict.is_low_confidence());
+}
+
 // --- JIRA tickets as `tga jira sync` stores them -----------------------------
 
 /// Scorer coverage for JIRA rows written by `tga jira sync`. Each payload

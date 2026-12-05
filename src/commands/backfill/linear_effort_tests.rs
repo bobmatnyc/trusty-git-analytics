@@ -52,6 +52,46 @@ fn effort(db: &Database, id: &str) -> Option<(Option<f64>, i64)> {
 /// empty.
 #[tokio::test]
 async fn synced_linear_issues_reach_fact_pm_effort() {
+    let db = synced_and_scored().await;
+
+    assert_eq!(
+        effort(&db, "ENG-7"),
+        Some((Some(3.0), 0)),
+        "the child is scored with its estimate as story points"
+    );
+    assert_eq!(
+        effort(&db, "ENG-1"),
+        Some((Some(3.0), 1)),
+        "the parent counts the child"
+    );
+}
+
+/// #310: the low-confidence flag changes no Linear score. Both issues carry
+/// an estimate and a description, so neither is flagged, and each keeps the
+/// score the v1 formula gave it before #310.
+#[tokio::test]
+async fn linear_scores_are_unchanged_and_not_low_confidence() {
+    let db = synced_and_scored().await;
+    let read = |id: &str| -> (Option<f64>, Option<i64>) {
+        db.connection()
+            .query_row(
+                "SELECT effort_score, low_confidence FROM fact_pm_effort \
+                 WHERE work_item_id = ?1 AND work_item_source = 'linear'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("effort row")
+    };
+
+    // 1.0 + 0.15 description (6 words) + 1.2 story points (3 x 0.4).
+    assert_eq!(read("ENG-7"), (Some(2.35), Some(0)));
+    // The same, plus 2.0 for one child.
+    assert_eq!(read("ENG-1"), (Some(4.35), Some(0)));
+}
+
+/// Sync ENG-1 and its child ENG-7 from a mock Linear, then run both
+/// backfills.
+async fn synced_and_scored() -> Database {
     let server = MockServer::start().await;
     let nodes = vec![
         issue_node("uuid-ENG-1", "ENG-1", None),
@@ -92,15 +132,5 @@ async fn synced_linear_issues_reach_fact_pm_effort() {
         .single()
         .expect("instant");
     backfill_pm_effort_at(&mut db, false, scored_at).expect("pm-effort");
-
-    assert_eq!(
-        effort(&db, "ENG-7"),
-        Some((Some(3.0), 0)),
-        "the child is scored with its estimate as story points"
-    );
-    assert_eq!(
-        effort(&db, "ENG-1"),
-        Some((Some(3.0), 1)),
-        "the parent counts the child"
-    );
+    db
 }

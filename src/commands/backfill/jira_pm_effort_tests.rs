@@ -387,3 +387,87 @@ mod description_and_reporter {
         assert_eq!(effort_pm.as_deref(), Some(REPORTER_ID));
     }
 }
+
+/// #310 (cto-reports #408 Q6, option A): a ticket without story points is
+/// scored from the signals it has and flagged low-confidence; a ticket with
+/// story points and a description keeps its score and is not flagged.
+mod low_confidence {
+    use super::*;
+    use tga::collect::jira::work_item::tests::with_description;
+    use tga::core::db::count_low_confidence;
+
+    const DESCRIPTION: &str = "Load each tenant nightly.";
+
+    /// `(score_status, effort_score, low_confidence)` of one JIRA row.
+    fn flagged(db: &Database, id: &str) -> (String, Option<f64>, Option<i64>) {
+        db.connection()
+            .query_row(
+                "SELECT score_status, effort_score, low_confidence FROM fact_pm_effort \
+                 WHERE work_item_id = ?1 AND work_item_source = 'jira'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("effort row")
+    }
+
+    /// No story points: 3 transitions and 2 comments carry the score.
+    fn unpointed() -> (Value, usize) {
+        let issue = synced_issue(
+            "TST-40",
+            "Backfill the importer for older tenant data",
+            "Task",
+            OLD,
+            None,
+            None,
+            3,
+        );
+        (with_description(issue, DESCRIPTION), 2)
+    }
+
+    /// 5 story points, a description, 2 transitions and 3 comments.
+    fn pointed() -> (Value, usize) {
+        let issue = synced_issue(
+            "TST-41",
+            "Build the importer for the staging tenant",
+            "Story",
+            OLD,
+            None,
+            Some(5.0),
+            2,
+        );
+        (with_description(issue, DESCRIPTION), 3)
+    }
+
+    #[test]
+    fn a_synced_ticket_without_story_points_is_scored_and_flagged_low_confidence() {
+        let mut db = Database::open_in_memory().expect("db");
+        store(&db, vec![unpointed(), pointed()]);
+        backfill(&mut db, scored_at());
+
+        // 1.0 + 0.1 description (4 words) + 1.6 comments + 1.5 transitions.
+        assert_eq!(
+            flagged(&db, "TST-40"),
+            ("SCORED".to_string(), Some(4.2), Some(1)),
+            "scored, not deferred, and flagged"
+        );
+        assert_eq!(
+            count_low_confidence(db.connection()).expect("count"),
+            1,
+            "reports can count the flagged rows"
+        );
+    }
+
+    #[test]
+    fn a_synced_ticket_with_story_points_keeps_its_score_and_is_not_flagged() {
+        let mut db = Database::open_in_memory().expect("db");
+        store(&db, vec![pointed()]);
+        backfill(&mut db, scored_at());
+
+        // 1.0 + 0.1 description + 2.4 comments + 1.0 transitions + 2.0
+        // story points: the pre-#310 score, unchanged.
+        assert_eq!(
+            flagged(&db, "TST-41"),
+            ("SCORED".to_string(), Some(6.5), Some(0))
+        );
+    }
+}
