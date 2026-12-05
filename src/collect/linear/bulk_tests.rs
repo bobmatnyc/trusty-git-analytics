@@ -310,6 +310,71 @@ async fn a_429_with_only_reset_headers_waits_the_reset_delay() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+/// A 200 issues page carrying `X-RateLimit-Requests-*` headers: no requests
+/// left and the reset `reset_in_ms` away, so `pace_delay` asks for that
+/// whole interval (under `MAX_PACE_DELAY`).
+fn paced_page(reset_in_ms: i64) -> ResponseTemplate {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    page_response(vec![], false, None)
+        .insert_header("X-RateLimit-Requests-Remaining", "0")
+        .insert_header(
+            "X-RateLimit-Requests-Reset",
+            (now_ms + reset_in_ms).to_string(),
+        )
+}
+
+/// #300 criterion 3: a successful bulk response paces through `post_bulk`.
+/// Removing the `next_pause` call from `post_bulk` makes this fail. Real
+/// time, not `start_paused`: a paused clock auto-advances while the runtime
+/// waits on the mock server's socket and can fire reqwest's timeout. Binds a
+/// mock-server port, so it runs on EVO.
+#[tokio::test]
+async fn a_success_with_rate_limit_headers_paces_before_returning() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(paced_page(400))
+        .mount(&server)
+        .await;
+    let started = std::time::Instant::now();
+    mock_client(&server.uri())
+        .fetch_team_issues_page(&eng(true), None, ISSUES_PAGE_SIZE, 1)
+        .await
+        .expect("page fetched");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(300),
+        "post_bulk did not pace: {waited:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "waited {waited:?}"
+    );
+}
+
+/// #300 criterion 3: once the run's `PaceBudget` is spent, `post_bulk`
+/// returns without the pause the headers ask for. Binds a mock-server port,
+/// so it runs on EVO.
+#[tokio::test]
+async fn a_spent_pace_budget_skips_the_pause() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(paced_page(5_000))
+        .mount(&server)
+        .await;
+    let mut client = mock_client(&server.uri());
+    client.pace = ratelimit::PaceBudget::new(std::time::Duration::ZERO);
+    let started = std::time::Instant::now();
+    client
+        .fetch_team_issues_page(&eng(true), None, ISSUES_PAGE_SIZE, 1)
+        .await
+        .expect("page fetched");
+    let waited = started.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(2),
+        "a spent budget still paced: {waited:?}"
+    );
+}
+
 /// #300 AC4: a 429's `Retry-After` is honoured through `post_bulk`, ahead of
 /// the policy backoff. Binds a mock-server port, so it runs on EVO.
 #[tokio::test]
