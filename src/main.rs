@@ -28,6 +28,7 @@ use crate::commands::args::{
 use crate::commands::audit::AuditArgs;
 use crate::commands::author::AuthorArgs;
 use crate::commands::backfill::BackfillArgs;
+use crate::commands::correlate::CorrelateArgs;
 use crate::commands::dora::DoraArgs;
 use crate::commands::eval::EvalArgs;
 use crate::commands::inspect::InspectArgs;
@@ -123,6 +124,8 @@ enum Commands {
     Collect(CollectArgs),
     /// Classify collected commits using the four-tier cascade (Stage 2).
     Classify(ClassifyArgs),
+    /// Link commits and pull requests to stored board items (no network) (#272).
+    Correlate(CorrelateArgs),
     /// Generate productivity reports from classified commits (Stage 3).
     Report(ReportArgs),
     /// Aggregate pull-request metrics per engineer.
@@ -347,7 +350,8 @@ async fn run() -> anyhow::Result<()> {
     // `tga config keys list` never triggers a network update-check call. The
     // check is throttled to once per 24 h (on-disk cache) so on a typical run
     // this costs only a sub-millisecond cache file read.
-    if !matches!(cli.command, Commands::Config(_)) {
+    // #272: `correlate` is the local-only scheduled pass; it makes no network call.
+    if !matches!(cli.command, Commands::Config(_) | Commands::Correlate(_)) {
         if let Some(info) = trusty_common::update::check_throttled(
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION"),
@@ -444,6 +448,14 @@ async fn run() -> anyhow::Result<()> {
         return commands::linear::run_match_report_at(&config, &db_path, args);
     }
 
+    // #272: headless correlation for scheduled jobs. A WRITING command: it
+    // opens through the migrating `Database::open`, never read-only, but is
+    // dispatched before the shared open so a missing file fails instead of
+    // being created and reported as zero links.
+    if let Commands::Correlate(args) = &cli.command {
+        return commands::correlate::run(&db_path, args).map(|_| ());
+    }
+
     // #111: the eval harness reads a database copy through its own read-only
     // open (`--db`) and must never reach the creating, migrating open below.
     if let Commands::Eval(args) = cli.command {
@@ -509,6 +521,7 @@ async fn run() -> anyhow::Result<()> {
         Commands::Tui(_) => unreachable!("tui dispatched above"),
         Commands::Profile(_) => unreachable!("profile dispatched above"),
         Commands::Inspect(_) => unreachable!("inspect dispatched above"),
+        Commands::Correlate(_) => unreachable!("correlate dispatched above"),
         Commands::Eval(_) => unreachable!("eval dispatched above"),
         Commands::Install(_) => unreachable!("install dispatched above"),
         Commands::Config(_) => unreachable!("config dispatched above"),
