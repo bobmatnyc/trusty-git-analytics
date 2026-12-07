@@ -100,6 +100,35 @@ Stage 2 only — run classification cascade against cached commits.
 The "By bucket" breakdown names the bucket map's source: `classification.buckets`,
 the rules file, or tga's built-in fallback (#111).
 
+### `tga correlate`
+
+Run the deterministic correlation pass without the TUI or a collect (#272),
+for a scheduled job. It is the same pass `tga tui` runs on `c` and `tga audit`
+runs after collection:
+
+- adds `commit_work_items` rows for commits whose ticket key matches a stored
+  `work_items` row (`INSERT OR IGNORE`; existing rows are kept);
+- deletes and rebuilds `pr_work_items` on every run, from Linear attachments
+  and the PR branch, title, body and commit keys. A link whose evidence is
+  gone is dropped; a second run with the same data writes the same rows.
+
+Local only: it reads and writes the database named by the global `--config` /
+`--database` flags, makes no network call (it skips the release update check),
+needs no credentials and no TTY. It has no flags of its own.
+
+The database file must already exist. Unlike most writing commands, a missing
+or empty path is an error rather than a new empty database.
+
+On success it prints one line to stdout and exits 0:
+
+```text
+correlated 1840 commit(s): 12 linked, 900 already linked, 3 ticket without board item, 925 without ticket (0 via branch, 4 via PR title, 1 via PR body), 611 PR links
+```
+
+`PR links` is the number of `pr_work_items` rows after the rebuild. Exit
+non-zero, with no summary printed, when the path is missing, empty or not a
+SQLite database, when a migration fails, or when the pass fails.
+
 ### `tga rules list`
 
 | Flag | Default | Description |
