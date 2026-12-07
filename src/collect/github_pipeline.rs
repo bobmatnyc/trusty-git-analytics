@@ -429,6 +429,11 @@ mod review_select_tests;
 #[path = "github_pipeline_reviewer_fault_tests.rs"]
 mod reviewer_fault_tests;
 
+// #320: a failing reviewer fetch must not starve older PRs under the cap.
+#[cfg(test)]
+#[path = "github_pipeline_retry_horizon_tests.rs"]
+mod retry_horizon_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
