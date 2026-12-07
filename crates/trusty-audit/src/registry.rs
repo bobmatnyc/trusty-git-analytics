@@ -66,9 +66,10 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use trusty_common::file_lock::with_exclusive_lock;
+use trusty_common::file_lock::with_exclusive_lock_timeout;
 
 use crate::clone;
 use crate::config::{self, EngagementConfig};
@@ -594,8 +595,9 @@ pub fn engagement_targets(
 /// [`crate::workdir::write_private_atomically`] does not close that — it makes
 /// one write untearable, not a load-mutate-save atomic.
 /// What: the whole critical section under
-/// [`trusty_common::file_lock::with_exclusive_lock`], the workspace's one
-/// implementation of it (#5344), now guarding the config. Returns whether this
+/// [`trusty_common::file_lock::with_exclusive_lock_timeout`], the workspace's
+/// one implementation of it (#5344), now guarding the config and waiting at
+/// most [`ENGAGEMENT_LOCK_TIMEOUT`] (#316). Returns whether this
 /// call is the one that appended; `false` means another writer had registered
 /// the same target first, which is the ordinary idempotent no-op.
 /// Test: `super::registry_tests::concurrent_registrations_keep_every_target`,
@@ -614,7 +616,29 @@ pub fn engagement_targets(
 /// bypass — [`AuditError::NoEngagementConfig`] when there is no config to
 /// declare anything in, plus whatever [`update`] fails with.
 pub fn register(config_path: &Path, work: &WorkDir, target: &Target) -> Result<bool, AuditError> {
-    locked(config_path, || {
+    register_within(config_path, work, target, ENGAGEMENT_LOCK_TIMEOUT)
+}
+
+/// [`register`] with the lock wait bounded by `wait` instead of
+/// [`ENGAGEMENT_LOCK_TIMEOUT`].
+///
+/// Why: #316. The timeout arm is a failure branch, so it needs a test proving
+/// it fails closed. Reaching it through [`register`] would mean holding the
+/// lock for a full [`ENGAGEMENT_LOCK_TIMEOUT`]; a parameter lets the test reach
+/// the same code with a bound of milliseconds.
+/// What: the body [`register`] runs, with `wait` handed to [`locked`].
+/// Test: `super::registry_tests::a_lock_wait_that_expires_registers_nothing`.
+///
+/// # Errors
+///
+/// The same set as [`register`].
+fn register_within(
+    config_path: &Path,
+    work: &WorkDir,
+    target: &Target,
+    wait: Duration,
+) -> Result<bool, AuditError> {
+    locked(config_path, wait, || {
         update(config_path, work, |registry| {
             registry.insert(target.clone())
         })
@@ -633,7 +657,7 @@ pub fn register(config_path: &Path, work: &WorkDir, target: &Target) -> Result<b
 ///
 /// The same set as [`register`].
 pub fn deregister(config_path: &Path, work: &WorkDir, target: &Target) -> Result<bool, AuditError> {
-    locked(config_path, || {
+    locked(config_path, ENGAGEMENT_LOCK_TIMEOUT, || {
         update(config_path, work, |registry| registry.remove(target))
     })
 }
@@ -693,17 +717,52 @@ fn update(
     Ok(true)
 }
 
-/// Run `f` holding the engagement config's exclusive lock.
+/// How long a writer waits for the engagement config's exclusive lock.
+///
+/// Why: #316. The lock polls — a non-blocking attempt every 20 ms against a
+/// wall-clock deadline, with no queue and no fairness — so a waiter that the
+/// scheduler parks keeps spending its budget while it is not running, and can
+/// lose the race again each time it wakes. The 10 s
+/// [`trusty_common::file_lock::DEFAULT_LOCK_TIMEOUT`] this inherited ran out on
+/// a host at load 18 to 29 on 28 cores with sixteen writers whose critical
+/// section is a sub-millisecond read and rename: every one of those timeouts was
+/// spurious, with no holder wedged. Sixty seconds is six times the bound that
+/// failed. Any wait in that range under real contention is scheduling, not a
+/// stuck writer, because the work done under the lock is a single file rewrite.
+///
+/// The cost: a holder that is genuinely wedged — stopped, or blocked inside a
+/// filesystem call — makes an interactive `taudit add`, `taudit remove` or
+/// engagement create sit silent for up to a minute before the same
+/// [`AuditError::RegistryLock`] / [`AuditError::EngagementNotCreated`] it
+/// returned before, with the holder's pid in the message. Those paths are
+/// operator-driven and contend only with each other, so a wedged holder is rare
+/// and a minute is still an answer, not a hang.
+/// What: the bound [`register`], [`deregister`] and
+/// [`crate::engagement::create`] hand to
+/// [`trusty_common::file_lock::with_exclusive_lock_timeout`]. Expiry is a
+/// refusal; nothing proceeds without the lock.
+/// Test: `super::registry_tests::the_engagement_lock_outwaits_the_interactive_default`,
+/// `super::registry_tests::no_engagement_lock_inherits_the_interactive_default`,
+/// `super::registry_tests::a_lock_wait_that_expires_registers_nothing`.
+pub(crate) const ENGAGEMENT_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run `f` holding the engagement config's exclusive lock, waiting at most
+/// `wait` for it.
 ///
 /// The lock guards `config_path` through its `.lock` sidecar, so it survives the
-/// rename [`crate::workdir::write_private_atomically`] publishes with.
+/// rename [`crate::workdir::write_private_atomically`] publishes with. When the
+/// wait expires `f` never runs and the result is [`AuditError::RegistryLock`].
 fn locked<T>(
     config_path: &Path,
+    wait: Duration,
     f: impl FnOnce() -> Result<T, AuditError>,
 ) -> Result<T, AuditError> {
-    with_exclusive_lock(config_path, f).map_err(|source| AuditError::RegistryLock {
-        path: config_path.to_path_buf(),
-        source,
+    // #316: an explicit bound, never the 10 s interactive default, which a loaded host exhausts.
+    with_exclusive_lock_timeout(config_path, wait, f).map_err(|source| {
+        AuditError::RegistryLock {
+            path: config_path.to_path_buf(),
+            source,
+        }
     })?
 }
 
@@ -1058,6 +1117,105 @@ trusty-review = "0.15.1"
         assert_eq!(appended.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(declared_ids(&config), vec!["acme/api"]);
         assert_eq!(registered_ids(&work), vec!["acme/api"]);
+    }
+
+    /// #316, the regression: no engagement-config lock in this crate may fall
+    /// back to `with_exclusive_lock`, whose 10 s interactive default a loaded
+    /// host exhausts with no holder wedged. The production halves of both files
+    /// that take the lock are scanned, split at the test module so this test's
+    /// own needle does not match itself, and comment lines are skipped so a doc
+    /// link to the function is not a call. Before #316 both files called it.
+    #[test]
+    fn no_engagement_lock_inherits_the_interactive_default() {
+        const NEEDLE: &str = "with_exclusive_lock";
+        for (file, source) in [
+            ("registry.rs", include_str!("registry.rs")),
+            ("engagement.rs", include_str!("engagement.rs")),
+        ] {
+            let production = source
+                .split("#[cfg(test)]")
+                .next()
+                .expect("split always yields a first part");
+            for (n, line) in production.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for (at, _) in line.match_indices(NEEDLE) {
+                    assert!(
+                        line[at + NEEDLE.len()..].starts_with("_timeout"),
+                        "{file}:{} takes the lock at the 10 s default: {line}",
+                        n + 1
+                    );
+                }
+            }
+        }
+    }
+
+    /// #316: the bound the scan above requires is one that outlasts the
+    /// default that failed, by a margin a scheduler stall cannot cross.
+    #[test]
+    fn the_engagement_lock_outwaits_the_interactive_default() {
+        let default = trusty_common::file_lock::DEFAULT_LOCK_TIMEOUT;
+        assert!(
+            ENGAGEMENT_LOCK_TIMEOUT >= default * 6,
+            "{ENGAGEMENT_LOCK_TIMEOUT:?} is too close to the {default:?} that timed out under load"
+        );
+    }
+
+    /// 🔴 #316, the Fail-Open Check on the timeout arm: a writer that cannot
+    /// take the lock within its bound is refused with
+    /// [`AuditError::RegistryLock`] and writes nothing — neither the config nor
+    /// the working copy. The lock is held from another thread through a second
+    /// descriptor, which `flock(2)` treats as a separate holder, and the bound is
+    /// 50 ms so the case costs a fraction of a second.
+    #[test]
+    fn a_lock_wait_that_expires_registers_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let work = work_in(tmp.path());
+        let config = engagement_in(tmp.path());
+        let before = std::fs::read_to_string(&config).expect("read");
+        let wait = std::time::Duration::from_millis(50);
+
+        std::thread::scope(|scope| {
+            // Both channels live inside the scope, so a failed assertion drops
+            // the release sender while unwinding and the holder still exits.
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let held_config = &config;
+            scope.spawn(move || {
+                trusty_common::file_lock::with_exclusive_lock(held_config, || {
+                    held_tx.send(()).expect("the waiter is listening");
+                    // Held until the waiter has given up; a dropped sender ends it too.
+                    let _ = release_rx.recv();
+                })
+                .expect("the holder takes the free lock");
+            });
+            held_rx.recv().expect("the holder took the lock");
+
+            let err = register_within(&config, &work, &repo("acme/api"), wait)
+                .expect_err("a lock that cannot be taken must not read as a registration");
+            release_tx.send(()).expect("the holder is waiting");
+
+            let AuditError::RegistryLock { source, .. } = &err else {
+                panic!("expected RegistryLock, got {err:?}");
+            };
+            assert_eq!(source.kind(), std::io::ErrorKind::TimedOut, "{err:?}");
+            let timeout = source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<trusty_common::file_lock::LockTimeout>())
+                .expect("the timeout carries its LockTimeout");
+            assert_eq!(timeout.waited, wait, "the bound passed is the bound used");
+        });
+
+        assert_eq!(
+            std::fs::read_to_string(&config).expect("read"),
+            before,
+            "a refused registration modified the engagement"
+        );
+        assert!(
+            !Registry::path(&work).exists(),
+            "a refused registration wrote the working copy"
+        );
     }
 
     /// 🔴 #5979's migration, stated as the case that produced it: an operator

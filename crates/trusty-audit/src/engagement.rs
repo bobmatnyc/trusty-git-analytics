@@ -51,7 +51,7 @@
 
 use std::path::{Path, PathBuf};
 
-use trusty_common::file_lock::{lock_path, with_exclusive_lock};
+use trusty_common::file_lock::{lock_path, with_exclusive_lock_timeout};
 
 use crate::config::{self, EngagementConfig, EngagementIdentity, SecretKey};
 use crate::error::AuditError;
@@ -156,8 +156,10 @@ pub struct NewEngagement {
 /// it is owner-only from the moment it exists and a symlink pre-planted at the
 /// temporary's name is refused rather than followed (#5868).
 ///
-/// This blocks on that lock, which `crate::registry` takes over the same file.
-/// It is not reentrant: a caller already holding it self-deadlocks.
+/// This blocks on that lock, which `crate::registry` takes over the same file,
+/// for at most [`crate::registry::ENGAGEMENT_LOCK_TIMEOUT`] (#316).
+/// It is not reentrant: a caller already holding it waits out that bound and
+/// fails.
 /// Test: `engagement_tests`.
 ///
 /// # Errors
@@ -231,15 +233,20 @@ pub fn create(
     // through the same sidecar, so a mint also serialises against a target
     // being registered. A lock that cannot be taken is a refusal, never an
     // unserialised write.
-    let published = with_exclusive_lock(&config_path, || {
-        publish(
-            &config_path,
-            &rendered,
-            &public_key_path,
-            &public_text,
-            options.force,
-        )
-    })
+    // #316: the registry's bound, not the 10 s interactive default a loaded host exhausts.
+    let published = with_exclusive_lock_timeout(
+        &config_path,
+        crate::registry::ENGAGEMENT_LOCK_TIMEOUT,
+        || {
+            publish(
+                &config_path,
+                &rendered,
+                &public_key_path,
+                &public_text,
+                options.force,
+            )
+        },
+    )
     .map_err(|source| AuditError::EngagementNotCreated {
         path: config_path.clone(),
         source: Box::new(AuditError::WorkDir {
