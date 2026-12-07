@@ -11,6 +11,8 @@ pub mod author;
 pub mod backfill;
 pub mod classify;
 pub mod collect;
+// #272: the correlation pass as a headless verb.
+pub mod correlate;
 pub mod date_range;
 pub mod deployments;
 pub mod dora;
