@@ -1,2 +1,0 @@
-Added
-- `tga correlate` runs the commit-to-ticket and PR-to-ticket correlation pass without the TUI and without a collect, so a scheduled job can build `commit_work_items` and rebuild `pr_work_items`. It is local only (no network call, no credentials, no TTY), uses the database from the global `--config` / `--database` flags, prints one summary line with the pass's counts and exits 0. A missing, empty or non-SQLite database file, or a failed pass, exits non-zero with no summary; the command never creates a database (#272).

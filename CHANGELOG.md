@@ -6,6 +6,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.14.0] — 2026-12-07
+
+### Added
+
+- `tga correlate` runs the commit-to-ticket and PR-to-ticket correlation pass without the TUI and without a collect, so a scheduled job can build `commit_work_items` and rebuild `pr_work_items`. It is local only (no network call, no credentials, no TTY), uses the database from the global `--config` / `--database` flags, prints one summary line with the pass's counts and exits 0. A missing, empty or non-SQLite database file, or a failed pass, exits non-zero with no summary; the command never creates a database (#272).
+- `collect_run_reviewer_faults` table (migration v45): one row per `tga collect` run with `started_at`, `finished_at`, `reviewer_pass_ran` and the reviewer-fetch counts `failed_403`, `failed_404` and `failed_other`. The counts are NULL when no reviewer pass ran and 0 when it ran clean. The row is written when the run ends in error too; a `--dry-run` writes none (#314).
+
+### Fixed
+
+- Linear bulk reads (`tga linear sync` issue walks, history, comments and entity fetches) now pace every successful request across Linear's whole rate-limit window instead of only below 100 requests left: each pause is the time to the window's reset over the requests left, so a full window paces lightly and a low one heavily. The complexity window counts too, reading its points left as requests at 600 points each; the tighter window sets the pause. One pause is capped at 60 s and a run's total pacing at one hour, after which a single warn line says pacing has stopped and the 429 path takes over. Pauses under a second log at debug, longer ones at info (#300).
+- The `trusty-audit-ui` build script now re-runs under `SKIP_UI_BUILD=1` when the placeholder `ui/dist/index.html` is missing, so a sync that deletes `ui/dist` while `target/` survives no longer fails the build with a `tauri::generate_context!` panic on the missing `frontendDist` (#317, [#318](https://github.com/bobmatnyc/trusty-git-analytics/pull/318)).
+
+### Changed
+
+- A GitHub reviewer fetch that answers HTTP 403 (token scope or SAML SSO) no longer fails `tga collect`. The run exits 0 and prints one warning naming the pull requests; those pull requests keep their `reviews_checked_at`, so the next `tga collect` selects them again. HTTP 404 stays a counted warning. A 5xx after retries, 401, 410, a transport or parse error, or a failure with no HTTP status still fails the reviewer stage and the run. The PR-list fetch keeps treating 403 as a stage failure (#314).
+
 ## [10.13.0] — 2026-12-05
 
 ### Added
