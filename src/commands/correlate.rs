@@ -32,7 +32,7 @@ use tga::core::progress::ProgressBus;
   body and commit keys.\n\n\
 Reads and writes only the local database; no network call, no credentials, no\n\
 TTY. The database must already exist. Exit 0 on success; non-zero when the\n\
-database cannot be opened or the pass fails.",
+database cannot be opened or the pass fails. Applies pending schema migrations.",
     after_help = "EXAMPLES:\n\
   tga correlate\n\
   tga --database ~/data/tga.db correlate"
@@ -51,6 +51,7 @@ pub struct CorrelateArgs {}
 /// Test: `tests::correlate_links_prs_and_is_idempotent`,
 /// `tests::correlate_refuses_a_missing_database`,
 /// `tests::correlate_errors_on_a_non_sqlite_file`,
+/// `tests::correlate_refuses_a_zero_byte_database`,
 /// `tests::correlate_errors_when_the_pass_fails`.
 ///
 /// # Errors
@@ -249,6 +250,19 @@ mod tests {
         let path = dir.path().join("garbage.db");
         std::fs::write(&path, vec![0x5a_u8; 8192]).expect("write garbage");
         assert!(run(&path, &CorrelateArgs::default()).is_err());
+    }
+
+    /// #272 fail-open check: a zero-byte file is refused and left untouched,
+    /// never migrated and reported as zero links.
+    #[test]
+    fn correlate_refuses_a_zero_byte_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("empty.db");
+        std::fs::write(&path, b"").expect("write empty file");
+        let err = run(&path, &CorrelateArgs::default()).expect_err("empty db must fail");
+        assert!(err.to_string().contains("non-empty file"), "{err}");
+        let len = std::fs::metadata(&path).expect("stat").len();
+        assert_eq!(len, 0, "the empty database was written to");
     }
 
     /// #272 fail-open check: a failure inside the pass is returned, not

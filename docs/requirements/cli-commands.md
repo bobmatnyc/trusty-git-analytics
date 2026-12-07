@@ -117,7 +117,9 @@ Local only: it reads and writes the database named by the global `--config` /
 needs no credentials and no TTY. It has no flags of its own.
 
 The database file must already exist. Unlike most writing commands, a missing
-or empty path is an error rather than a new empty database.
+or empty path is an error rather than a new empty database. Like other writing
+commands, it applies any pending schema migrations when it opens the database,
+so back up the file before the first run after upgrading tga.
 
 On success it prints one line to stdout and exits 0:
 
