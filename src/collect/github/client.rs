@@ -11,7 +11,9 @@ use crate::collect::fault::CollectionFault;
 use crate::collect::github::budget::{
     FetchBudget, OrgBudgets, RunBudget, MAX_PAGES, PULLS_MAX_PAGES,
 };
-use crate::collect::github::fetch_faults::{http_status, FaultWording, FetchFaults};
+use crate::collect::github::fetch_faults::{
+    http_status, reviews_response, FaultWording, FetchFaults,
+};
 use crate::collect::github::repo_resolver::{
     build_http_client_with_token, parse_slug, resolve_github_token,
 };
@@ -684,7 +686,9 @@ impl GitHubClient {
             let url = format!(
                 "{base}/repos/{owner}/{repo}/pulls/{pr_number}/reviews?per_page={PAGE_SIZE}&page={page}"
             );
-            let resp = self.retry_request(&url).await?.error_for_status()?;
+            // #320: a rate-limit 403 must stay distinguishable from a
+            // permission 403, so the body is read before it is dropped.
+            let resp = reviews_response(self.retry_request(&url).await?).await?;
             let batch: Vec<GitHubReview> = resp.json().await?;
             let n = batch.len();
             out.extend(batch);

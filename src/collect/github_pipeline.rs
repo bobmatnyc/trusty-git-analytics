@@ -215,6 +215,8 @@ enum ReviewFetch {
         /// HTTP status GitHub answered with; `None` for a transport, parse or
         /// slug failure that carries no status.
         status: Option<u16>,
+        /// #320: GitHub's 403 was a rate limit, so the PR is not held back.
+        rate_limited: bool,
         /// The error text, for the per-PR debug line.
         message: String,
     },
@@ -249,12 +251,14 @@ async fn fetch_reviews(
                         // #146: keep the status code the run's faults report.
                         Err(e) => ReviewFetch::Failed {
                             status: http_status(&e),
+                            rate_limited: matches!(e, CollectError::GitHubRateLimit403 { .. }),
                             message: e.to_string(),
                         },
                     }
                 }
                 _ => ReviewFetch::Failed {
                     status: None,
+                    rate_limited: false,
                     message: format!(
                         "malformed repository slug '{repository}'; skipping reviewer fetch"
                     ),
@@ -369,7 +373,11 @@ fn record_review_outcomes(
                     ));
                 }
             }
-            ReviewFetch::Failed { status, message } => {
+            ReviewFetch::Failed {
+                status,
+                rate_limited: rate_limit_403,
+                message,
+            } => {
                 // #146: skip this PR and continue, but count it — a warning
                 // line alone let 20,916 dropped 403s report a clean run.
                 debug!(
@@ -380,8 +388,9 @@ fn record_review_outcomes(
                 let pr = format!("{repository}#{pr_number}");
                 // #320: a 403/404 waits out the retry horizon instead of
                 // taking a capped slot every run. A failed write is collected
-                // and fails the stage below, never dropped.
-                if let Some(code @ (403 | 404)) = status {
+                // and fails the stage below, never dropped. A rate-limit 403
+                // is transient: no record, so it is retried next run.
+                if let (Some(code @ (403 | 404)), false) = (status, rate_limit_403) {
                     if let Err(e) =
                         record_review_fetch_failure(db.connection(), pr_db_id, code, checked_at)
                     {

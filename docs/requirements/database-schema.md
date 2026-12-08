@@ -431,7 +431,7 @@ how many GitHub reviewer fetches the run dropped. Migration
 A reviewer fetch that answers HTTP 403 (token scope or SAML SSO) is a named warning, not a
 stage failure: `tga collect` exits 0 for it, the pull request keeps its
 `reviews_checked_at`, and the next run selects it again (under a cap, only after the
-7-day retry horizon of `pr_reviewer_fetch_failures`, #320). HTTP 404 stays a counted warning.
+10-day retry horizon of `pr_reviewer_fetch_failures`, #320). HTTP 404 stays a counted warning.
 Every other failure — 5xx after retries, 401, 410, transport and parse errors, a failure
 with no HTTP status — still fails the reviewer stage and the run. Rate-limited pull
 requests are not counted here (#6553).
@@ -467,15 +467,28 @@ A 403 or 404 leaves `reviews_checked_at` unchanged, so without this table the fa
 pull request was selected on every run and took one `github.review_fetch_max_prs` slot
 each time; when the newest `cap` candidates all failed, older ones were never fetched.
 
-**Retry horizon: 7 days.** While `review_fetch_max_prs` > 0 and `--force-refresh-prs` is
+**Retry horizon: 10 days.** While `review_fetch_max_prs` > 0 and `--force-refresh-prs` is
 off, the reviewer pass does not select a pull request whose row has `failed_at` later than
-(now − 7 days). From `failed_at` + 7 days on it is selectable again. 403 (token scope,
+(now − 10 days). From `failed_at` + 10 days on it is selectable again. 403 (token scope,
 SAML SSO) and 404 (deleted repository or pull request) need an operator fix, so retrying
-every run gains little; a weekly retry still picks a fix up within one week.
+every run only spends cap slots. In practice:
 
-A later successful fetch deletes the row; a repeated 403 or 404 rewrites it. Every other
-failure (5xx after retries, 401, 410, transport and parse errors, no HTTP status) and a
-rate limit write no row and keep retrying every run. With `review_fetch_max_prs: 0` (no
+- Weekly runs 6 to 8 days apart: the next run skips the pull request and the run after
+  retries it (when the failing run recorded the failure within 2 days of its start).
+- Daily runs: skipped for about 10 days, retried by the first run that starts at least 10
+  days after `failed_at`.
+
+`failed_at` is the clock taken after the run's selection, which is why the horizon is not
+7 days: a 7-day hold could end just before the next weekly run, depending on start-time
+jitter.
+
+A later successful fetch deletes the row; a repeated 403 or 404 rewrites it. A later
+failure of any other kind leaves the row as it is. A 403 that is a rate limit — rate-limit
+headers, or a body that names a rate limit, as GitHub's header-less secondary-rate-limit
+403 does — writes no row and is retried next run; a 403 whose body cannot be read counts
+as a permission 403. Every other failure (5xx after retries, 401, 410, transport and parse
+errors, no HTTP status) and every rate limit write no row and keep retrying every run.
+With `review_fetch_max_prs: 0` (no
 cap) the selection ignores this table. The per-run counts in
 `collect_run_reviewer_faults` still count every 403 and 404 fetch that was attempted.
 

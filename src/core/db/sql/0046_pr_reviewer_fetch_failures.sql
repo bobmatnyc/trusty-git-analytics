@@ -15,16 +15,23 @@
 --     request deletes the row.
 --   * `http_status` is 403 or 404. `failed_at` is the reviewer pass's wall
 --     clock, UTC RFC 3339 with milliseconds.
---   * Retry horizon: 7 days. While `cap` > 0 and `--force-refresh-prs` is
---     off, a pull request whose row has `failed_at` later than (now − 7 days)
---     is not selected; from `failed_at` + 7 days on it is selectable again.
+--   * Retry horizon: 10 days. While `cap` > 0 and `--force-refresh-prs` is
+--     off, a pull request whose row has `failed_at` later than (now − 10 days)
+--     is not selected; from `failed_at` + 10 days on it is selectable again.
 --     Both conditions are operator-fixed (token scope, SAML authorisation, a
---     deleted repository or PR), not transient, so retrying daily gains
---     little; a weekly retry still picks up a fix within one week.
+--     deleted repository or PR), not transient. Weekly runs 6 to 8 days
+--     apart: the next run skips the pull request and the run after retries it
+--     (when the failing run recorded it within 2 days of its start). Daily
+--     runs: skipped for about 10 days, retried by the first run that starts
+--     at least 10 days after `failed_at`. Not 7 days: `failed_at` is taken
+--     after the run's selection, so a 7-day hold could end just before the
+--     next weekly run, depending on start-time jitter.
 --   * A later successful fetch deletes the row. A failure that is retried and
 --     fails again rewrites `http_status` and `failed_at`.
---   * Every other failure (5xx, 401, 410, transport, parse, no status) and a
---     rate limit write no row and keep retrying every run.
+--   * A 403 that is a rate limit (rate-limit headers, or a body that names a
+--     rate limit, as GitHub's header-less secondary-limit 403 does) writes no
+--     row. Every other failure (5xx, 401, 410, transport, parse, no status)
+--     and every rate limit write no row and keep retrying every run.
 --   * With `cap` = 0 (no cap) the selection ignores this table.
 --
 -- Additive only: a new table; no existing table, column or row changes, and

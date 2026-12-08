@@ -66,6 +66,7 @@ fn failure_rows(conn: &Connection) -> Vec<(i64, i64, String)> {
 fn failed(status: Option<u16>) -> ReviewFetch {
     ReviewFetch::Failed {
         status,
+        rate_limited: false,
         message: format!("{status:?}"),
     }
 }
@@ -222,12 +223,15 @@ fn only_403_and_404_are_held_back_and_every_failure_is_still_counted() {
 /// and the boundary must be exact so the horizon is the documented one.
 /// What: PR 2 (newer) answers 403 at `FAILED_AT`; cap 1. One millisecond
 /// before `FAILED_AT` + horizon the selection is PR 1; at the boundary it is
-/// PR 2 again. A repeat 403 a week later moves `failed_at` and holds PR 2 back
-/// again.
+/// PR 2 again. A repeat 403 on that retry moves `failed_at` and holds PR 2
+/// back again.
 /// Test: this test itself.
 #[test]
 fn a_failed_pr_is_selectable_again_once_the_horizon_passes() {
-    assert_eq!(REVIEW_FETCH_RETRY_HORIZON_DAYS, 7, "the documented horizon");
+    assert_eq!(
+        REVIEW_FETCH_RETRY_HORIZON_DAYS, 10,
+        "the documented horizon"
+    );
     let mut db = Database::open_in_memory().expect("open db");
     let ids = seed_n(db.connection(), 2);
     let fail_at = |at: &str, db: &mut Database| {
@@ -242,11 +246,108 @@ fn a_failed_pr_is_selectable_again_once_the_horizon_passes() {
     assert_eq!(selected_at(conn, false, 1, after_failure(h, -1)), vec![1]);
     assert_eq!(selected_at(conn, false, 1, after_failure(h, 0)), vec![2]);
 
-    let again = "2024-06-08T00:00:00.000Z";
+    let again = "2024-06-11T00:00:00.000Z";
     fail_at(again, &mut db);
     let conn = db.connection();
     assert_eq!(failure_rows(conn), vec![(2, 403, again.to_string())]);
     assert_eq!(selected_at(conn, false, 1, after_failure(h, 0)), vec![1]);
+}
+
+/// Why: #320 finding A — production runs weekly with start-time jitter, and
+/// `failed_at` is taken after the run's selection. The hold must cover the
+/// next weekly run wherever in its 6-to-8-day window it starts, and end
+/// before the run after.
+/// What: run N starts 3 hours before it records PR 2's 403 at `FAILED_AT`
+/// (a long selection). With cap 1, a run starting 6 days or 8 days after run
+/// N selects PR 1; a run starting 12 days after run N (two short weekly gaps)
+/// selects PR 2 again.
+/// Test: this test itself. Fails with a 7-day horizon at the 8-day end.
+#[test]
+fn a_failed_pr_is_held_for_the_next_weekly_run_across_jitter() {
+    let mut db = Database::open_in_memory().expect("open db");
+    let ids = seed_n(db.connection(), 2);
+    let mut stats = CollectionStats::default();
+    let o = vec![(ids[1], "acme/widgets".to_string(), 2, failed(Some(403)))];
+    record_review_outcomes(&mut db, o, 1, FAILED_AT, Vec::new(), &mut stats);
+
+    let three_hours = 3 * 60 * 60 * 1000;
+    let run_n_start = |days: i64| after_failure(days, -three_hours);
+    let conn = db.connection();
+    assert_eq!(selected_at(conn, false, 1, run_n_start(6)), vec![1], "6 d");
+    assert_eq!(selected_at(conn, false, 1, run_n_start(8)), vec![1], "8 d");
+    assert_eq!(
+        selected_at(conn, false, 1, run_n_start(12)),
+        vec![2],
+        "12 d"
+    );
+}
+
+/// Why: #320 finding B — a rate-limit 403 is transient. GitHub sends some
+/// secondary-rate-limit 403s with no rate-limit header, naming the limit only
+/// in the body. Holding those for the horizon would starve PRs that one
+/// burst touched; they must retry next run like before.
+/// What: one pass at concurrency 1 where PR 2 answers a header-less 403 with
+/// GitHub's documented secondary-rate-limit body and PR 1 a plain permission
+/// 403. Asserts only PR 1 gets a failed-fetch record, both count as 403s
+/// (#314), no stage fails, and a capped selection right after picks PR 2.
+/// Test: this test itself.
+#[tokio::test]
+async fn a_rate_limit_403_is_not_held_but_a_permission_403_is() {
+    let server = MockServer::start().await;
+    let bodies = [
+        (
+            1,
+            "Resource protected by organization SAML enforcement. You must grant your \
+             Personal Access token access to this organization.",
+        ),
+        (
+            2,
+            "You have exceeded a secondary rate limit. Please wait a few minutes before \
+             you try again. If you reach out to GitHub Support for help, please include \
+             the request ID 0000:0000:0000000:0000000:00000000.",
+        ),
+    ];
+    for (n, message) in bodies {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/widgets/pulls/{n}/reviews")))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "message": message,
+                "documentation_url": "https://docs.github.com/rest"
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    let mut db = Database::open_in_memory().expect("open db");
+    seed_n(db.connection(), 2);
+    let client = GitHubClient::new_for_reviews(&GithubConfig::default())
+        .expect("client builds")
+        .with_api_base(server.uri());
+    let prs = select_review_candidates(db.connection(), false, 2).expect("select");
+    let mut stats = CollectionStats::default();
+    ingest_reviews(&mut db, &client, 1, &prs, &mut stats).await;
+
+    assert!(
+        stats.stage_failures().is_empty(),
+        "a 403 must not fail the stage; got: {:?}",
+        stats.errors
+    );
+    assert_eq!(
+        stats.reviewer_faults,
+        Some(ReviewerFaultCounts {
+            failed_403: 2,
+            failed_404: 0,
+            failed_other: 0,
+        })
+    );
+    let conn = db.connection();
+    let held: Vec<i64> = failure_rows(conn).into_iter().map(|(n, _, _)| n).collect();
+    assert_eq!(held, vec![1], "only the permission 403 is held back");
+    assert_eq!(
+        selected_at(conn, false, 1, chrono::Utc::now()),
+        vec![2],
+        "the rate-limited PR is retried next run"
+    );
 }
 
 /// Why: #320 — a stale record would hold a fetchable PR out of the cap for up

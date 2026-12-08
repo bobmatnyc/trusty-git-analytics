@@ -34,12 +34,51 @@ const MAX_LISTED: usize = 20;
 /// The HTTP status a fetch error carries, if GitHub answered at all.
 ///
 /// A non-success response reaches the caller as [`CollectError::Http`] via
-/// `error_for_status`; every other variant has no status.
+/// `error_for_status`, or (#320) a reviews 403 rate limit as
+/// [`CollectError::GitHubRateLimit403`]; every other variant has no status.
 pub(crate) fn http_status(err: &CollectError) -> Option<u16> {
     match err {
         CollectError::Http(e) => e.status().map(|s| s.as_u16()),
+        // #320: still a 403 for the #314 per-run counts.
+        CollectError::GitHubRateLimit403 { .. } => Some(403),
         _ => None,
     }
+}
+
+/// Pass a success response through; turn a failure into its error.
+///
+/// Why: #320 — the reviewer pass holds a 403'd pull request out of capped
+/// selection for a retry horizon, which is wrong for a rate-limit 403.
+/// GitHub sends some secondary-rate-limit 403s with neither `Retry-After` nor
+/// `x-ratelimit-remaining: 0`; only the body message ("You have exceeded a
+/// secondary rate limit ...") says so, and `error_for_status` drops the body.
+/// What: a success is returned unchanged. A 403 with rate-limit headers, or
+/// whose body mentions "rate limit" (case-insensitive), becomes
+/// [`CollectError::GitHubRateLimit403`]. Every other failure, including a 403
+/// whose body cannot be read, is the usual [`CollectError::Http`].
+/// Test: `crate::collect::github_pipeline::retry_horizon_tests::a_rate_limit_403_is_not_held_but_a_permission_403_is`.
+pub(crate) async fn reviews_response(
+    resp: reqwest::Response,
+) -> Result<reqwest::Response, CollectError> {
+    let Err(err) = resp.error_for_status_ref().map(|_| ()) else {
+        return Ok(resp);
+    };
+    if resp.status() != reqwest::StatusCode::FORBIDDEN {
+        return Err(err.into());
+    }
+    if crate::collect::github::budget::rate_limit_delay(403, resp.headers()).is_some() {
+        return Err(CollectError::GitHubRateLimit403 {
+            message: "rate-limit headers present".to_string(),
+        });
+    }
+    // #320: an unreadable body is treated as a permission 403 (held back).
+    let body = resp.text().await.unwrap_or_default();
+    if body.to_ascii_lowercase().contains("rate limit") {
+        return Err(CollectError::GitHubRateLimit403 {
+            message: body.chars().take(200).collect(),
+        });
+    }
+    Err(err.into())
 }
 
 /// Wording for one pass's fault messages.
