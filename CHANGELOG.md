@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- A GitHub pull request whose reviewer fetch answers HTTP 403 or 404 no longer takes a `review_fetch_max_prs` slot on every run. The reviewer pass records it in the new `pr_reviewer_fetch_failures` table (migration v46) and skips it for 7 days, so older pull requests behind a block of always-failing ones get fetched. After 7 days it is selected again; a successful fetch deletes the record. With `review_fetch_max_prs: 0`, under `--force-refresh-prs`, and for every other failure (5xx, 401, 410, transport, rate limit) selection is unchanged. The per-run counts in `collect_run_reviewer_faults` still count every failed fetch. If the record cannot be written, the reviewer stage fails and names the pull requests (#320).
+
 ## [10.14.0] — 2026-12-07
 
 ### Added

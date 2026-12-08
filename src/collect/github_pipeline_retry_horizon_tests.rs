@@ -13,12 +13,69 @@ use rusqlite::{params, Connection};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::ingest_reviews;
+use super::{ingest_reviews, record_review_outcomes, ReviewFetch};
 use crate::collect::collector::CollectionStats;
-use crate::collect::github::reviewer_store::select_review_candidates;
+use crate::collect::github::reviewer_store::{
+    select_review_candidates, select_review_candidates_at, REVIEW_FETCH_RETRY_HORIZON_DAYS,
+};
 use crate::collect::github::GitHubClient;
 use crate::core::config::GithubConfig;
-use crate::core::db::Database;
+use crate::core::db::{Database, ReviewerFaultCounts};
+
+/// The wall clock the record-level tests hand to `record_review_outcomes`.
+const FAILED_AT: &str = "2024-06-01T00:00:00.000Z";
+
+/// `FAILED_AT` plus `days`, plus `millis` milliseconds.
+fn after_failure(days: i64, millis: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(FAILED_AT)
+        .expect("parse")
+        .with_timezone(&chrono::Utc)
+        + chrono::Duration::days(days)
+        + chrono::Duration::milliseconds(millis)
+}
+
+/// The PR numbers a selection as of `now` returns, in order.
+fn selected_at(
+    conn: &Connection,
+    force: bool,
+    cap: u32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<u64> {
+    select_review_candidates_at(conn, force, cap, now)
+        .expect("select")
+        .into_iter()
+        .map(|(_, _, n)| n)
+        .collect()
+}
+
+/// `(pr_number, http_status, failed_at)` for every failed-fetch record.
+fn failure_rows(conn: &Connection) -> Vec<(i64, i64, String)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.pr_number, f.http_status, f.failed_at \
+             FROM pr_reviewer_fetch_failures f JOIN pull_requests p ON p.id = f.pr_id \
+             ORDER BY p.pr_number",
+        )
+        .expect("prepare");
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+fn failed(status: Option<u16>) -> ReviewFetch {
+    ReviewFetch::Failed {
+        status,
+        message: format!("{status:?}"),
+    }
+}
+
+/// Seed PRs 1..=n (PR n newest) and return their ids, oldest first.
+fn seed_n(conn: &Connection, n: i64) -> Vec<i64> {
+    (1..=n)
+        .map(|i| seed(conn, i, &format!("2024-{i:02}-01T00:00:00+00:00")))
+        .collect()
+}
 
 /// Seed a GitHub PR in `acme/widgets` with the given `updated_at`.
 fn seed(conn: &Connection, pr_number: i64, updated_at: &str) -> i64 {
@@ -115,4 +172,158 @@ async fn failing_newest_prs_do_not_starve_an_older_pr_under_the_cap() {
         )
         .expect("count reviewer rows");
     assert_eq!(rows, 1, "the older PR's review must be stored");
+}
+
+/// Why: #320 — only a 403 or 404 earns a failed-fetch record; 5xx and every
+/// other class keep retrying every run. Criterion 3: the #314 per-run counts
+/// still count every attempted failed fetch. `cap = 0` and
+/// `--force-refresh-prs` selection is unchanged.
+/// What: PRs 1..4 answer fetched, 500, 404, 403. Asserts counts 1 / 1 / 1,
+/// records for PRs 3 (404) and 4 (403) only, a capped selection of PR 2 alone,
+/// an uncapped selection of PRs 4, 3, 2, and a forced selection of all four.
+/// Test: this test itself.
+#[test]
+fn only_403_and_404_are_held_back_and_every_failure_is_still_counted() {
+    let mut db = Database::open_in_memory().expect("open db");
+    let ids = seed_n(db.connection(), 4);
+    let repo = || "acme/widgets".to_string();
+    let outcomes = vec![
+        (ids[0], repo(), 1, ReviewFetch::Fetched(Vec::new())),
+        (ids[1], repo(), 2, failed(Some(500))),
+        (ids[2], repo(), 3, failed(Some(404))),
+        (ids[3], repo(), 4, failed(Some(403))),
+    ];
+    let mut stats = CollectionStats::default();
+    record_review_outcomes(&mut db, outcomes, 4, FAILED_AT, Vec::new(), &mut stats);
+
+    assert_eq!(
+        stats.reviewer_faults,
+        Some(ReviewerFaultCounts {
+            failed_403: 1,
+            failed_404: 1,
+            failed_other: 1,
+        })
+    );
+    let conn = db.connection();
+    assert_eq!(
+        failure_rows(conn),
+        vec![
+            (3, 404, FAILED_AT.to_string()),
+            (4, 403, FAILED_AT.to_string()),
+        ]
+    );
+    let now = after_failure(0, 1);
+    assert_eq!(selected_at(conn, false, 10, now), vec![2], "capped");
+    assert_eq!(selected_at(conn, false, 0, now), vec![4, 3, 2], "cap 0");
+    assert_eq!(selected_at(conn, true, 1, now), vec![4, 3, 2, 1], "forced");
+}
+
+/// Why: #320 — a held-back PR must come back once the retry horizon passes,
+/// and the boundary must be exact so the horizon is the documented one.
+/// What: PR 2 (newer) answers 403 at `FAILED_AT`; cap 1. One millisecond
+/// before `FAILED_AT` + horizon the selection is PR 1; at the boundary it is
+/// PR 2 again. A repeat 403 a week later moves `failed_at` and holds PR 2 back
+/// again.
+/// Test: this test itself.
+#[test]
+fn a_failed_pr_is_selectable_again_once_the_horizon_passes() {
+    assert_eq!(REVIEW_FETCH_RETRY_HORIZON_DAYS, 7, "the documented horizon");
+    let mut db = Database::open_in_memory().expect("open db");
+    let ids = seed_n(db.connection(), 2);
+    let fail_at = |at: &str, db: &mut Database| {
+        let mut stats = CollectionStats::default();
+        let o = vec![(ids[1], "acme/widgets".to_string(), 2, failed(Some(403)))];
+        record_review_outcomes(db, o, 1, at, Vec::new(), &mut stats);
+    };
+    fail_at(FAILED_AT, &mut db);
+
+    let h = REVIEW_FETCH_RETRY_HORIZON_DAYS;
+    let conn = db.connection();
+    assert_eq!(selected_at(conn, false, 1, after_failure(h, -1)), vec![1]);
+    assert_eq!(selected_at(conn, false, 1, after_failure(h, 0)), vec![2]);
+
+    let again = "2024-06-08T00:00:00.000Z";
+    fail_at(again, &mut db);
+    let conn = db.connection();
+    assert_eq!(failure_rows(conn), vec![(2, 403, again.to_string())]);
+    assert_eq!(selected_at(conn, false, 1, after_failure(h, 0)), vec![1]);
+}
+
+/// Why: #320 — a stale record would hold a fetchable PR out of the cap for up
+/// to the horizon after the operator fixed access.
+/// What: PR 1 answers 403, then is fetched. Asserts the record is gone and,
+/// once GitHub reports a later `updated_at`, PR 1 is selected under a cap
+/// inside the old horizon.
+/// Test: this test itself.
+#[test]
+fn a_successful_fetch_clears_the_failure_record() {
+    let mut db = Database::open_in_memory().expect("open db");
+    let id = seed(db.connection(), 1, "2024-01-01T00:00:00+00:00");
+    let mut stats = CollectionStats::default();
+    let fail = vec![(id, "acme/widgets".to_string(), 1, failed(Some(403)))];
+    record_review_outcomes(&mut db, fail, 1, FAILED_AT, Vec::new(), &mut stats);
+    assert_eq!(failure_rows(db.connection()).len(), 1);
+
+    let ok = vec![(
+        id,
+        "acme/widgets".to_string(),
+        1,
+        ReviewFetch::Fetched(Vec::new()),
+    )];
+    let mut stats = CollectionStats::default();
+    record_review_outcomes(&mut db, ok, 1, FAILED_AT, Vec::new(), &mut stats);
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+
+    let conn = db.connection();
+    assert!(failure_rows(conn).is_empty(), "the record is cleared");
+    assert!(marker(conn, 1).is_some(), "the fetched PR is marked");
+    conn.execute(
+        "UPDATE pull_requests SET updated_at = '2024-05-01T00:00:00Z' WHERE id = ?1",
+        params![id],
+    )
+    .expect("bump updated_at");
+    assert_eq!(selected_at(conn, false, 1, after_failure(0, 1)), vec![1]);
+}
+
+/// Why: #320 Fail-Open Check — the record write must not fail silently: a
+/// lost record means the PR keeps taking capped slots, which is the bug.
+/// What: drops `pr_reviewer_fetch_failures`, then PR 2 answers 403 and PR 1
+/// 404. Asserts one stage failure naming both PRs (so `tga collect` exits
+/// non-zero), the 403 and 404 warnings still present, and counts 1 / 1 / 0.
+/// Test: this test itself. Catches an error arm that drops or only logs the
+/// write error.
+#[test]
+fn a_failed_record_write_fails_the_stage_and_keeps_the_counts() {
+    let mut db = Database::open_in_memory().expect("open db");
+    let ids = seed_n(db.connection(), 2);
+    db.connection()
+        .execute_batch("DROP TABLE pr_reviewer_fetch_failures;")
+        .expect("drop table");
+    let outcomes = vec![
+        (ids[1], "acme/widgets".to_string(), 2, failed(Some(403))),
+        (ids[0], "acme/widgets".to_string(), 1, failed(Some(404))),
+    ];
+    let mut stats = CollectionStats::default();
+    record_review_outcomes(&mut db, outcomes, 2, FAILED_AT, Vec::new(), &mut stats);
+
+    let failures = stats.stage_failures();
+    assert_eq!(failures.len(), 1, "one stage failure: {:?}", stats.errors);
+    let msg = &failures[0].message;
+    for needle in [
+        "could not record",
+        "2 pull request(s)",
+        "acme/widgets#2",
+        "acme/widgets#1",
+    ] {
+        assert!(msg.contains(needle), "missing `{needle}` in: {msg}");
+    }
+    assert_eq!(stats.errors.len(), 3, "403 + 404 warnings + 1 failure");
+    assert_eq!(
+        stats.reviewer_faults,
+        Some(ReviewerFaultCounts {
+            failed_403: 1,
+            failed_404: 1,
+            failed_other: 0,
+        })
+    );
 }
