@@ -259,6 +259,19 @@ pub enum CollectError {
         retry_after: Option<std::time::Duration>,
     },
 
+    /// A GitHub reviews fetch answered HTTP 403 for a rate limit (#320).
+    ///
+    /// Why: GitHub sends some secondary-rate-limit 403s with no rate-limit
+    /// header and says so only in the body. The reviewer pass holds a
+    /// permission 403 back for a retry horizon; a rate-limit 403 is transient
+    /// and must keep retrying next run, so the two need different values.
+    /// It still counts as a 403 (`fetch_faults::http_status`).
+    #[error("HTTP 403 rate limit from GitHub: {message}")]
+    GitHubRateLimit403 {
+        /// The rate-limit header seen, or an excerpt of GitHub's body message.
+        message: String,
+    },
+
     /// A Linear team holds more issues in the sync window than the
     /// configured `--max-issues` cap (#190).
     ///

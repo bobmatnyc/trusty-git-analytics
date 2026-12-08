@@ -22,7 +22,8 @@ use crate::collect::github::fetch_faults::{http_status, FaultWording, FetchFault
 use crate::collect::github::org_discovery::{discover_org_repos_within, effective_orgs};
 use crate::collect::github::repo_resolver::build_http_client;
 use crate::collect::github::reviewer_store::{
-    mark_reviews_checked, select_review_candidates, upsert_github_pr_reviewer,
+    clear_review_fetch_failure, mark_reviews_checked, record_review_fetch_failure,
+    select_review_candidates, upsert_github_pr_reviewer,
 };
 use crate::collect::github::types::GitHubReview;
 use crate::collect::github::GitHubClient;
@@ -214,6 +215,8 @@ enum ReviewFetch {
         /// HTTP status GitHub answered with; `None` for a transport, parse or
         /// slug failure that carries no status.
         status: Option<u16>,
+        /// #320: GitHub's 403 was a rate limit, so the PR is not held back.
+        rate_limited: bool,
         /// The error text, for the per-PR debug line.
         message: String,
     },
@@ -248,12 +251,14 @@ async fn fetch_reviews(
                         // #146: keep the status code the run's faults report.
                         Err(e) => ReviewFetch::Failed {
                             status: http_status(&e),
+                            rate_limited: matches!(e, CollectError::GitHubRateLimit403 { .. }),
                             message: e.to_string(),
                         },
                     }
                 }
                 _ => ReviewFetch::Failed {
                     status: None,
+                    rate_limited: false,
                     message: format!(
                         "malformed repository slug '{repository}'; skipping reviewer fetch"
                     ),
@@ -312,8 +317,12 @@ async fn ingest_reviews(
 /// #245 marker for a PR fetched and stored, the fetch notices, the #6553
 /// rate-limit fault, and the [`FetchFaults`] faults — then sets
 /// `stats.reviewer_faults`. `total` is how many PRs the pass attempted.
+/// #320: a 403 or 404 also writes the PR's failed-fetch record (one stage
+/// failure names any PR whose record could not be written), and a fetched PR
+/// has its record cleared.
 /// Test: `reviewer_fault_tests::a_reviewer_403_is_a_warning_keeps_the_marker_and_is_reselected`,
-/// `reviewer_fault_tests::every_other_reviewer_failure_still_fails_the_stage_and_counts_as_other`.
+/// `reviewer_fault_tests::every_other_reviewer_failure_still_fails_the_stage_and_counts_as_other`,
+/// `retry_horizon_tests::a_failed_record_write_fails_the_stage_and_keeps_the_counts`.
 fn record_review_outcomes(
     db: &mut Database,
     fetched: Vec<(i64, String, u64, ReviewFetch)>,
@@ -325,6 +334,8 @@ fn record_review_outcomes(
     let mut rate_limited = 0usize;
     // #314: a reviewer 403 is a named warning, not a stage failure.
     let mut faults = FetchFaults::with_nonfatal_403();
+    // #320: PRs whose 403/404 record could not be written.
+    let mut unrecorded: Vec<String> = Vec::new();
     for (pr_db_id, repository, pr_number, outcome) in fetched {
         match outcome {
             ReviewFetch::Fetched(reviews) => {
@@ -354,8 +365,19 @@ fn record_review_outcomes(
                         ));
                     }
                 }
+                // #320: the fetch worked, so the PR is no longer held out of a
+                // capped selection. A failed delete only delays it.
+                if let Err(e) = clear_review_fetch_failure(conn, pr_db_id) {
+                    stats.skip_item(format!(
+                        "failed-fetch record not cleared for {repository}#{pr_number}: {e}"
+                    ));
+                }
             }
-            ReviewFetch::Failed { status, message } => {
+            ReviewFetch::Failed {
+                status,
+                rate_limited: rate_limit_403,
+                message,
+            } => {
                 // #146: skip this PR and continue, but count it — a warning
                 // line alone let 20,916 dropped 403s report a clean run.
                 debug!(
@@ -363,7 +385,19 @@ fn record_review_outcomes(
                     pr_number,
                     "GitHub reviewer fetch failed for PR: {message}"
                 );
-                faults.record(format!("{repository}#{pr_number}"), status);
+                let pr = format!("{repository}#{pr_number}");
+                // #320: a 403/404 waits out the retry horizon instead of
+                // taking a capped slot every run. A failed write is collected
+                // and fails the stage below, never dropped. A rate-limit 403
+                // is transient: no record, so it is retried next run.
+                if let (Some(code @ (403 | 404)), false) = (status, rate_limit_403) {
+                    if let Err(e) =
+                        record_review_fetch_failure(db.connection(), pr_db_id, code, checked_at)
+                    {
+                        unrecorded.push(format!("{pr} ({e})"));
+                    }
+                }
+                faults.record(pr, status);
             }
             // #6553: counted, not logged — see the aggregate below.
             ReviewFetch::RateLimited => rate_limited += 1,
@@ -389,6 +423,19 @@ fn record_review_outcomes(
         );
         warn!("{msg}");
         stats.skip_item(msg);
+    }
+    if !unrecorded.is_empty() {
+        // #320: without the record these PRs keep taking capped slots and can
+        // starve older PRs, so the stage fails rather than reading as done.
+        // They stay selectable next run; the fault counts below still hold.
+        let msg = format!(
+            "github reviewers: could not record the failed reviewer fetch of {} pull \
+             request(s), so they are not held back by the retry horizon: {}",
+            unrecorded.len(),
+            unrecorded.join(", ")
+        );
+        warn!("{msg}");
+        stats.fail_stage(msg);
     }
     // #314: the counts go to the run row before the tally is consumed.
     stats.reviewer_faults = Some(faults.counts());
@@ -428,6 +475,11 @@ mod review_select_tests;
 #[cfg(test)]
 #[path = "github_pipeline_reviewer_fault_tests.rs"]
 mod reviewer_fault_tests;
+
+// #320: a failing reviewer fetch must not starve older PRs under the cap.
+#[cfg(test)]
+#[path = "github_pipeline_retry_horizon_tests.rs"]
+mod retry_horizon_tests;
 
 #[cfg(test)]
 mod tests {

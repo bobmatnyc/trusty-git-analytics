@@ -430,7 +430,8 @@ how many GitHub reviewer fetches the run dropped. Migration
 
 A reviewer fetch that answers HTTP 403 (token scope or SAML SSO) is a named warning, not a
 stage failure: `tga collect` exits 0 for it, the pull request keeps its
-`reviews_checked_at`, and the next run selects it again. HTTP 404 stays a counted warning.
+`reviews_checked_at`, and the next run selects it again (under a cap, only after the
+10-day retry horizon of `pr_reviewer_fetch_failures`, #320). HTTP 404 stays a counted warning.
 Every other failure — 5xx after retries, 401, 410, transport and parse errors, a failure
 with no HTTP status — still fails the reviewer stage and the run. Rate-limited pull
 requests are not counted here (#6553).
@@ -454,6 +455,51 @@ The counts are NULL when no reviewer pass ran (no GitHub provider, `fetch_pr_rev
 off, the run failed before the pass, or the pass failed before it could fetch — its
 candidate query or client init) and 0 when it ran clean, including a pass that selected
 no pull request.
+
+---
+
+### `pr_reviewer_fetch_failures`
+
+One row per GitHub pull request whose most recent reviewer fetch answered HTTP 403 or
+404. Migration `0046_pr_reviewer_fetch_failures.sql` (#320).
+
+A 403 or 404 leaves `reviews_checked_at` unchanged, so without this table the failing
+pull request was selected on every run and took one `github.review_fetch_max_prs` slot
+each time; when the newest `cap` candidates all failed, older ones were never fetched.
+
+**Retry horizon: 10 days.** While `review_fetch_max_prs` > 0 and `--force-refresh-prs` is
+off, the reviewer pass does not select a pull request whose row has `failed_at` later than
+(now − 10 days). From `failed_at` + 10 days on it is selectable again. 403 (token scope,
+SAML SSO) and 404 (deleted repository or pull request) need an operator fix, so retrying
+every run only spends cap slots. In practice:
+
+- Weekly runs 6 to 8 days apart: the next run skips the pull request and the run after
+  it is selectable again (when the failing run recorded the failure within 2 days of its
+  start).
+- Daily runs: skipped for about 10 days, selectable again at the first selection at or
+  after `failed_at` + 10 days. `failed_at` is the reviewer pass's start clock, so at a
+  daily cadence that is the day-10 or day-11 run.
+
+Not 7 days: weekly runs can be 8 days apart.
+
+A later successful fetch deletes the row; a repeated 403 or 404 rewrites it. A later
+failure of any other kind leaves the row as it is. A 403 that is a rate limit — rate-limit
+headers, or a body that names a rate limit, as GitHub's header-less secondary-rate-limit
+403 does — writes no row and is retried next run; a 403 whose body cannot be read counts
+as a permission 403. Every other failure (5xx after retries, 401, 410, transport and parse
+errors, no HTTP status) and every rate limit write no row and keep retrying every run.
+With `review_fetch_max_prs: 0` (no
+cap) the selection ignores this table. The per-run counts in
+`collect_run_reviewer_faults` still count every 403 and 404 fetch that was attempted.
+
+If writing a row fails, the reviewer stage fails (`tga collect` exits non-zero) with one
+fault naming the pull requests; those pull requests stay selectable on the next run.
+
+| Column | Type | Nullable | Notes |
+|---|---|---|---|
+| `pr_id` | INTEGER PK | no | `pull_requests.id`; FK, `ON DELETE CASCADE` |
+| `http_status` | INTEGER | no | 403 or 404 |
+| `failed_at` | TEXT | no | The reviewer pass's wall clock, UTC RFC 3339 with milliseconds |
 
 ---
 
@@ -1074,6 +1120,7 @@ Migrations live in `src/core/db/sql/` and are registered in
 | 42 | `0042_linear_closed_weekly.sql` | `fact_linear_closed_weekly` table (#272) |
 | 44 | `0044_fact_pm_effort_low_confidence.sql` | `low_confidence` column on `fact_pm_effort` (#310) |
 | 45 | `0045_collect_run_reviewer_faults.sql` | `collect_run_reviewer_faults` table (#314) |
+| 46 | `0046_pr_reviewer_fetch_failures.sql` | `pr_reviewer_fetch_failures` table (#320) |
 
 Migrations 17 and 21 carry a `PRAGMA table_info` pre-flight guard, because a pre-release
 build may already have added their columns and SQLite has no

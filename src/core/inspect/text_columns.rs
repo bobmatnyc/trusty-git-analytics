@@ -374,6 +374,8 @@ pub const CONSTRAINED: &[&str] = &[
     // #245: RFC3339 timestamps written by the GitHub listing / reviewer pass.
     "pull_requests.updated_at",
     "pull_requests.reviews_checked_at",
+    // #320 (migration v46): the reviewer pass's wall clock at a 403/404.
+    "pr_reviewer_fetch_failures.failed_at",
     "repo_walk_state.repository",
     "repo_walk_state.head_sha",
     "repo_walk_state.head_ref",

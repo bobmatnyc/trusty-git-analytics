@@ -96,6 +96,25 @@ pub fn lookup_github_pr_id(
     }
 }
 
+/// Days a reviewer fetch that answered 403 or 404 keeps its PR out of a
+/// capped selection.
+///
+/// Why: #320 — both statuses need an operator fix (token scope, SAML SSO, a
+/// deleted repository or PR), so retrying every run only spends a
+/// `review_fetch_max_prs` slot. 10 days, not 7: weekly runs can be 8 days
+/// apart.
+/// What: a PR whose `pr_reviewer_fetch_failures.failed_at` is later than
+/// (now − this many days) is skipped; from `failed_at` + this many days on it
+/// is selectable again. Weekly runs 6 to 8 days apart: the next run skips
+/// the PR and the run after it is selectable again (when the earlier run
+/// recorded the failure within 2 days of its start). Daily runs: skipped by
+/// the runs of about the next 10 days and selectable again at the first
+/// selection at or after `failed_at` + 10 days; `failed_at` is the reviewer
+/// pass's start clock, so at a daily cadence that is the day-10 or day-11 run.
+/// Test: `crate::collect::github_pipeline::retry_horizon_tests::a_failed_pr_is_selectable_again_once_the_horizon_passes`,
+/// `crate::collect::github_pipeline::retry_horizon_tests::a_failed_pr_is_held_for_the_next_weekly_run_across_jitter`.
+pub const REVIEW_FETCH_RETRY_HORIZON_DAYS: i64 = 10;
+
 /// Select the GitHub pull requests the reviewer pass should fetch reviews for.
 ///
 /// Why: #245 — the pass selected every PR with no `pr_reviewers` row, ordered
@@ -103,19 +122,8 @@ pub fn lookup_github_pr_id(
 /// every run, oldest first; on a large history those PRs used up the rate
 /// budget and newer PRs never got reviews. A PR that had a row was never
 /// re-read, so reviews added later were lost.
-/// What: returns `(id, repository, pr_number)` for GitHub PRs whose
-/// `reviews_checked_at` is NULL or earlier than their `updated_at`, newest
-/// first by `updated_at` (falling back to `created_at`), at most `max_prs`
-/// rows (`0` = no cap). With `force_refresh` set it returns every GitHub PR,
-/// newest first, ignoring both the marker and the cap — the full re-fetch
-/// `--force-refresh-prs` asks for. Timestamps are compared with
-/// `julianday()`, so RFC3339 strings with different precision or offset
-/// spellings still order correctly.
-/// Test: `crate::collect::github_pipeline::review_select_tests` —
-/// `a_rate_limited_pass_leaves_the_unfetched_prs_selectable_next_run`,
-/// `a_pr_updated_after_its_check_is_selected_again`,
-/// `selection_is_newest_first_and_capped`,
-/// `force_refresh_selects_every_github_pr_ignoring_marker_and_cap`.
+/// What: [`select_review_candidates_at`] with the current UTC time.
+/// Test: see [`select_review_candidates_at`].
 ///
 /// # Errors
 ///
@@ -125,12 +133,42 @@ pub fn select_review_candidates(
     force_refresh: bool,
     max_prs: u32,
 ) -> Result<Vec<(i64, String, u64)>> {
+    select_review_candidates_at(conn, force_refresh, max_prs, chrono::Utc::now())
+}
+
+/// Select review candidates as of `now`.
+///
+/// Why: #320 — the retry horizon is measured from `now`, and a test needs to
+/// set it to probe the horizon's boundary.
+/// What: returns `(id, repository, pr_number)` for GitHub PRs whose
+/// `reviews_checked_at` is NULL or earlier than their `updated_at`, newest
+/// first by `updated_at` (falling back to `created_at`), at most `max_prs`
+/// rows (`0` = no cap). With a cap, a PR whose reviewer fetch answered 403 or
+/// 404 within the last [`REVIEW_FETCH_RETRY_HORIZON_DAYS`] days is skipped
+/// (#320). With `force_refresh` set it returns every GitHub PR, newest first,
+/// ignoring the marker, the failure record and the cap — the full re-fetch
+/// `--force-refresh-prs` asks for. Timestamps are compared with
+/// `julianday()`, so RFC3339 strings with different precision or offset
+/// spellings still order correctly.
+/// Test: `crate::collect::github_pipeline::review_select_tests` —
+/// `a_rate_limited_pass_leaves_the_unfetched_prs_selectable_next_run`,
+/// `a_pr_updated_after_its_check_is_selected_again`,
+/// `selection_is_newest_first_and_capped`,
+/// `force_refresh_selects_every_github_pr_ignoring_marker_and_cap`;
+/// `crate::collect::github_pipeline::retry_horizon_tests`.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] on SQL failure.
+pub fn select_review_candidates_at(
+    conn: &Connection,
+    force_refresh: bool,
+    max_prs: u32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<(i64, String, u64)>> {
     // #245: SQLite reads a negative LIMIT as "no limit".
-    let limit: i64 = if force_refresh || max_prs == 0 {
-        -1
-    } else {
-        i64::from(max_prs)
-    };
+    let capped = !force_refresh && max_prs > 0;
+    let limit: i64 = if capped { i64::from(max_prs) } else { -1 };
     let filter = if force_refresh {
         ""
     } else {
@@ -138,16 +176,31 @@ pub fn select_review_candidates(
         "AND (p.reviews_checked_at IS NULL \
               OR julianday(p.updated_at) > julianday(p.reviews_checked_at)) "
     };
+    // #320: under a cap, a PR refused with 403/404 inside the horizon takes
+    // no slot. Without a cap every candidate is fetched anyway, so skip none.
+    let horizon_filter = if capped {
+        "AND NOT EXISTS (SELECT 1 FROM pr_reviewer_fetch_failures f \
+                         WHERE f.pr_id = p.id \
+                           AND julianday(f.failed_at) > julianday(?2)) "
+    } else {
+        ""
+    };
+    let cutoff = (now - chrono::Duration::days(REVIEW_FETCH_RETRY_HORIZON_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&limit];
+    if capped {
+        args.push(&cutoff);
+    }
     let sql = format!(
         "SELECT p.id, p.repository, p.pr_number \
          FROM pull_requests p \
-         WHERE p.provider = 'github' {filter}\
+         WHERE p.provider = 'github' {filter}{horizon_filter}\
          ORDER BY julianday(COALESCE(p.updated_at, p.created_at)) DESC, p.id DESC \
          LIMIT ?1"
     );
     let mut stmt = conn.prepare(&sql).map_err(TgaError::from)?;
     let rows = stmt
-        .query_map(params![limit], |row| {
+        .query_map(args.as_slice(), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -179,6 +232,54 @@ pub fn mark_reviews_checked(conn: &Connection, pr_db_id: i64, checked_at: &str) 
     conn.execute(
         "UPDATE pull_requests SET reviews_checked_at = COALESCE(updated_at, ?2) WHERE id = ?1",
         params![pr_db_id, checked_at],
+    )
+    .map_err(TgaError::from)?;
+    Ok(())
+}
+
+/// Record that this PR's reviewer fetch answered 403 or 404.
+///
+/// Why: #320 — the reviews-checked marker stays unset for a refused fetch, so
+/// without a record the PR took a capped slot on every run and could starve
+/// older PRs.
+/// What: upserts `pr_reviewer_fetch_failures (pr_id, http_status,
+/// failed_at)`; a repeat failure overwrites the status and time.
+/// Test: `crate::collect::github_pipeline::retry_horizon_tests::failing_newest_prs_do_not_starve_an_older_pr_under_the_cap`.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] on SQL failure.
+pub fn record_review_fetch_failure(
+    conn: &Connection,
+    pr_db_id: i64,
+    http_status: u16,
+    failed_at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO pr_reviewer_fetch_failures (pr_id, http_status, failed_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(pr_id) DO UPDATE SET \
+           http_status = excluded.http_status, failed_at = excluded.failed_at",
+        params![pr_db_id, http_status, failed_at],
+    )
+    .map_err(TgaError::from)?;
+    Ok(())
+}
+
+/// Delete this PR's failed-fetch record after a successful fetch.
+///
+/// Why: #320 — a stale record would hold a fetchable PR out of the next
+/// capped selection for up to the retry horizon.
+/// What: deletes the PR's `pr_reviewer_fetch_failures` row, if any.
+/// Test: `crate::collect::github_pipeline::retry_horizon_tests::a_successful_fetch_clears_the_failure_record`.
+///
+/// # Errors
+///
+/// Returns [`TgaError::DbError`] on SQL failure.
+pub fn clear_review_fetch_failure(conn: &Connection, pr_db_id: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM pr_reviewer_fetch_failures WHERE pr_id = ?1",
+        params![pr_db_id],
     )
     .map_err(TgaError::from)?;
     Ok(())

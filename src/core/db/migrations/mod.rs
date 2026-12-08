@@ -23,6 +23,10 @@ mod v44_tests;
 #[cfg(test)]
 #[path = "v45_tests.rs"]
 mod v45_tests;
+// #320: migration v46 tests (`pr_reviewer_fetch_failures`).
+#[cfg(test)]
+#[path = "v46_tests.rs"]
+mod v46_tests;
 
 use rusqlite::Connection;
 use tracing::{debug, info};
@@ -309,6 +313,13 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 45,
         name: "collect_run_reviewer_faults",
         sql: include_str!("../sql/0045_collect_run_reviewer_faults.sql"),
+    },
+    // #320: per-PR 403/404 reviewer-fetch record for the retry horizon;
+    // additive, see the SQL file header.
+    Migration {
+        version: 46,
+        name: "pr_reviewer_fetch_failures",
+        sql: include_str!("../sql/0046_pr_reviewer_fetch_failures.sql"),
     },
 ];
 

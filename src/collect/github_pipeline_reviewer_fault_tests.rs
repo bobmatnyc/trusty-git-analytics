@@ -47,6 +47,7 @@ fn marker(conn: &Connection, pr_number: i64) -> Option<String> {
 fn failed(status: Option<u16>) -> ReviewFetch {
     ReviewFetch::Failed {
         status,
+        rate_limited: false,
         message: format!("{status:?}"),
     }
 }
