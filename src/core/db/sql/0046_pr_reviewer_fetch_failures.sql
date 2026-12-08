@@ -20,12 +20,12 @@
 --     is not selected; from `failed_at` + 10 days on it is selectable again.
 --     Both conditions are operator-fixed (token scope, SAML authorisation, a
 --     deleted repository or PR), not transient. Weekly runs 6 to 8 days
---     apart: the next run skips the pull request and the run after retries it
---     (when the failing run recorded it within 2 days of its start). Daily
---     runs: skipped for about 10 days, retried by the first run that starts
---     at least 10 days after `failed_at`. Not 7 days: `failed_at` is taken
---     after the run's selection, so a 7-day hold could end just before the
---     next weekly run, depending on start-time jitter.
+--     apart: the next run skips the pull request and the run after it is
+--     selectable again (when the failing run recorded it within 2 days of its
+--     start). Daily runs: skipped for about 10 days, selectable again at the
+--     first selection at or after `failed_at` + 10 days; `failed_at` is the
+--     reviewer pass's start clock, so at a daily cadence that is the day-10
+--     or day-11 run. Not 7 days: weekly runs can be 8 days apart.
 --   * A later successful fetch deletes the row. A failure that is retried and
 --     fails again rewrites `http_status` and `failed_at`.
 --   * A 403 that is a rate limit (rate-limit headers, or a body that names a

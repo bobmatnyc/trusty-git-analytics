@@ -474,13 +474,13 @@ SAML SSO) and 404 (deleted repository or pull request) need an operator fix, so 
 every run only spends cap slots. In practice:
 
 - Weekly runs 6 to 8 days apart: the next run skips the pull request and the run after
-  retries it (when the failing run recorded the failure within 2 days of its start).
-- Daily runs: skipped for about 10 days, retried by the first run that starts at least 10
-  days after `failed_at`.
+  it is selectable again (when the failing run recorded the failure within 2 days of its
+  start).
+- Daily runs: skipped for about 10 days, selectable again at the first selection at or
+  after `failed_at` + 10 days. `failed_at` is the reviewer pass's start clock, so at a
+  daily cadence that is the day-10 or day-11 run.
 
-`failed_at` is the clock taken after the run's selection, which is why the horizon is not
-7 days: a 7-day hold could end just before the next weekly run, depending on start-time
-jitter.
+Not 7 days: weekly runs can be 8 days apart.
 
 A later successful fetch deletes the row; a repeated 403 or 404 rewrites it. A later
 failure of any other kind leaves the row as it is. A 403 that is a rate limit — rate-limit

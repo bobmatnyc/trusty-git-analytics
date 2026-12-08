@@ -101,16 +101,16 @@ pub fn lookup_github_pr_id(
 ///
 /// Why: #320 — both statuses need an operator fix (token scope, SAML SSO, a
 /// deleted repository or PR), so retrying every run only spends a
-/// `review_fetch_max_prs` slot. 10 days, not 7: `failed_at` is taken after
-/// the run's selection, so a 7-day hold would expire just before or just
-/// after a weekly run's start depending on start-time jitter.
+/// `review_fetch_max_prs` slot. 10 days, not 7: weekly runs can be 8 days
+/// apart.
 /// What: a PR whose `pr_reviewer_fetch_failures.failed_at` is later than
 /// (now − this many days) is skipped; from `failed_at` + this many days on it
 /// is selectable again. Weekly runs 6 to 8 days apart: the next run skips
-/// the PR and the run after retries it (when the earlier run recorded the
-/// failure within 2 days of its start). Daily runs: skipped by the runs of
-/// about the next 10 days and retried by the first run that starts at least
-/// 10 days after `failed_at`.
+/// the PR and the run after it is selectable again (when the earlier run
+/// recorded the failure within 2 days of its start). Daily runs: skipped by
+/// the runs of about the next 10 days and selectable again at the first
+/// selection at or after `failed_at` + 10 days; `failed_at` is the reviewer
+/// pass's start clock, so at a daily cadence that is the day-10 or day-11 run.
 /// Test: `crate::collect::github_pipeline::retry_horizon_tests::a_failed_pr_is_selectable_again_once_the_horizon_passes`,
 /// `crate::collect::github_pipeline::retry_horizon_tests::a_failed_pr_is_held_for_the_next_weekly_run_across_jitter`.
 pub const REVIEW_FETCH_RETRY_HORIZON_DAYS: i64 = 10;
