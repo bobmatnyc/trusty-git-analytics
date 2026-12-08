@@ -45,6 +45,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [10.11.0] — 2026-11-30
 
+### Breaking
+
+- `core::db::pm_work::PmWorkCandidate` has a new public field, `reporter_account_type: Option<String>`, and `core::pm_work::PmWorkInput` has a new public field, `reporter_account_type: Option<&str>`. A struct literal that names every field needs it (`None` keeps the previous behaviour); `PmWorkInput` also accepts `..Default::default()`. Recorded after the release (#323).
+
 ### Added
 
 - `tga jira sync` now also stores the JIRA reporter's `accountType` (`atlassian`, `app` or `customer`) in the new `work_items.reporter_account_type` column (migration v43). A payload without the field stores NULL; a later sync or `tga collect` that carries no account type keeps the stored value. No other reporter field is stored.
