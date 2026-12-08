@@ -1,0 +1,2 @@
+Fixed
+- `taudit` target registration, removal and engagement creation now wait up to 60 s for the engagement config's lock instead of the shared 10 s default. On a heavily loaded host the polling lock spent its 10 s budget while waiters were descheduled, so racing writers failed with a spurious `RegistryLock` timeout and no holder wedged. A timeout is still a refusal that writes nothing; a genuinely stuck holder now takes up to a minute to report (#316).
