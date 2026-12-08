@@ -23,6 +23,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GATE="${GATE_SCRIPT:-${REPO_ROOT}/scripts/gate.sh}"
 [[ -f "${GATE}" ]] || { echo "FATAL: no gate at ${GATE}" >&2; exit 1; }
+# #323: the baseline picker beside the gate under test, else this repo's.
+BASELINE_SCRIPT="$(dirname "${GATE}")/semver-baseline.sh"
+[[ -f "${BASELINE_SCRIPT}" ]] || BASELINE_SCRIPT="${REPO_ROOT}/scripts/semver-baseline.sh"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
@@ -126,6 +129,10 @@ make_repo() {
     local dir="${WORK}/$1"
     mkdir -p "${dir}/scripts" "${dir}/website" "${dir}/crates/trusty-audit"
     cp "${GATE}" "${dir}/scripts/gate.sh"
+    # #323: the semver step's baseline picker, and target/ ignored as in the
+    # real repo, since the step saves its log under target/gate-logs/.
+    cp "${BASELINE_SCRIPT}" "${dir}/scripts/semver-baseline.sh"
+    printf '/target\n' >"${dir}/.gitignore"
     printf '[package]\nname = "tga"\nversion = "1.1.0"\n' >"${dir}/Cargo.toml"
     printf '[package]\nname = "trusty-audit"\nversion = "0.2.0"\n' >"${dir}/crates/trusty-audit/Cargo.toml"
     printf '{\n  "packageManager": "pnpm@9.15.9+sha512.abc"\n}\n' >"${dir}/website/package.json"
@@ -412,6 +419,67 @@ if [[ ${STATUS} -eq 2 ]] && has_line 'needs a clean, committed and pushed tree' 
     pass "--evo refuses a dirty tree before any step"
 else
     fail "evo dirty tree: status ${STATUS}"$'\n'"${OUT}"
+fi
+
+# #323: the semver baseline. crates.io (the curl stub) has tga 1.0.0 and 1.1.0.
+gitc() { git -C "$1" -c user.name=t -c user.email=t@example.com "${@:2}"; }
+
+# 16 -- a release tag newer than crates.io is the baseline; versions order
+#       numerically (v1.1.10 beats v1.1.9); the row names the baseline and the
+#       saved log, and the log holds the step's output.
+repo16="$(make_repo tag-baseline)"
+gitc "${repo16}" tag trusty-git-analytics-v1.1.9
+gitc "${repo16}" tag trusty-git-analytics-v1.1.10
+sed -i.bak 's/^version = "1.1.0"/version = "1.2.0"/' "${repo16}/Cargo.toml" && rm "${repo16}/Cargo.toml.bak"
+gitc "${repo16}" commit -q -am "bump 1.2.0"
+run_gate "${STUBS}" "${repo16}"
+log16="$(sed -n 's/.*log \(target\/gate-logs\/semver-[^ ;]*\.log\).*/\1/p' <<<"${OUT}" | head -n 1)"
+if [[ ${STATUS} -eq 0 ]] \
+    && has_line '^  PASS +semver-checks \(tga\) .*baseline release tag trusty-git-analytics-v1\.1\.10 \(not crates\.io 1\.1\.0\)' \
+    && logged "cargo semver-checks check-release --package tga --baseline-rev trusty-git-analytics-v1.1.10 --only-explicit-features" \
+    && [[ -n "${log16}" ]] && grep -qF -- "--baseline-rev trusty-git-analytics-v1.1.10" "${repo16}/${log16}" \
+    && [[ -z "$(git -C "${repo16}" status --porcelain)" ]]; then
+    pass "a newer release tag is the baseline, ordered numerically; the row names it and the saved log (#323)"
+else
+    fail "tag baseline: status ${STATUS} log '${log16}'"$'\n'"${OUT}"$'\n'"$(cat "${LOG}")"
+fi
+
+# 17 -- on a commit tagged with its own version the previous tag is the
+#       baseline; one commit past it, that release tag is.
+gitc "${repo16}" tag trusty-git-analytics-v1.2.0
+run_gate "${STUBS}" "${repo16}" --all
+if [[ ${STATUS} -eq 0 ]] && logged "--package tga --baseline-rev trusty-git-analytics-v1.1.10 " \
+    && ! logged "--baseline-rev trusty-git-analytics-v1.2.0"; then
+    pass "a release commit never compares against its own tag (#323)"
+else
+    fail "own tag: status ${STATUS}"$'\n'"${OUT}"$'\n'"$(cat "${LOG}")"
+fi
+gitc "${repo16}" commit -q --allow-empty -m "past the release"
+run_gate "${STUBS}" "${repo16}" --all
+if [[ ${STATUS} -eq 0 ]] && logged "--package tga --baseline-rev trusty-git-analytics-v1.2.0 "; then
+    pass "a tree past a release compares against that release's tag (#323)"
+else
+    fail "past release: status ${STATUS}"$'\n'"${OUT}"$'\n'"$(cat "${LOG}")"
+fi
+
+# 18 -- a shallow clone has no tags: crates.io is the baseline and the row
+#       says why; a semver break there is still report-only.
+repo18="${WORK}/shallow"
+git clone -q --depth 1 "file://${repo16}" "${repo18}"
+git -C "${repo18}" update-ref refs/remotes/origin/main HEAD
+run_gate "${STUBS}" "${repo18}" --all
+if [[ ${STATUS} -eq 0 ]] \
+    && has_line '^  PASS +semver-checks .*tga baseline crates\.io 1\.1\.0 \(no trusty-git-analytics-v\* tag usable: shallow clone\)' \
+    && logged "--package tga --baseline-version 1.1.0 "; then
+    pass "a shallow clone falls back to crates.io and the row says so (#323)"
+else
+    fail "shallow clone: status ${STATUS}"$'\n'"${OUT}"
+fi
+STUB_FAIL="check-release" run_gate "${STUBS}" "${repo18}" --all
+if [[ ${STATUS} -eq 0 ]] && has_line '^  REPORT-ONLY\(failed\) +semver-checks .*not blocking.*shallow clone.*log target/gate-logs/'; then
+    pass "a semver break with a fallback baseline stays report-only and names the log (#323)"
+else
+    fail "shallow report-only: status ${STATUS}"$'\n'"${OUT}"
 fi
 
 echo "== ${PASS} passed, ${FAIL} failed =="

@@ -14,9 +14,13 @@
 #   later steps. The summary lists every step as PASS, FAIL, SKIPPED(path) or
 #   REPORT-ONLY, and the gate exits non-zero when any blocking step failed.
 #   cargo-semver-checks is report-only (standing owner ruling): its failure is
-#   printed but never fails the gate. A missing tool or toolchain fails the
-#   gate before any step runs; nothing is silently skipped. A change to
-#   scripts/gate*.sh also runs scripts/gate-selftest.sh; a gate started by
+#   printed but never fails the gate. Its baseline comes from
+#   scripts/semver-baseline.sh (the previous release tag when newer than
+#   crates.io, #323); its row names that baseline and the log file under
+#   target/gate-logs/ that holds the step's full output. A missing tool or
+#   toolchain fails the gate before any step runs; nothing is silently
+#   skipped. A change to scripts/gate*.sh or scripts/semver-baseline.sh also
+#   runs scripts/gate-selftest.sh; a gate started by
 #   a live run of that selftest (a nonce only that run holds) lists the step
 #   as SKIPPED(nested) instead of starting the selftest again.
 #
@@ -138,7 +142,8 @@ changed '^(install\.sh|scripts/install-sh-selftest\.sh)$' && RUN_INSTALL_SH=1
 changed '^(scripts/check-engagement-pins(-selftest)?\.sh|crates/trusty-audit/templates/engagement\.template\.toml)$' \
     && RUN_PINS=1
 RUN_GATE_SELFTEST=0
-changed '^scripts/gate[^/]*\.sh$' && RUN_GATE_SELFTEST=1
+# #323: semver-baseline.sh is part of the gate's semver step.
+changed '^scripts/(gate[^/]*|semver-baseline)\.sh$' && RUN_GATE_SELFTEST=1
 # Recursion guard: a nested gate must not start the selftest that started it.
 # gate-selftest.sh writes a random nonce to a file in its own temp dir, which
 # it deletes on exit, and passes both to each gate it runs. Only a nonce that
@@ -338,62 +343,40 @@ step_engagement_pins() {
     x bash scripts/check-engagement-pins-selftest.sh
 }
 
-# Port of semver.yml's check: compare each package against its greatest
-# non-yanked, non-prerelease crates.io release strictly below its declared
-# version. HTTP 404 (never published) is a clean skip.
-step_semver() {
-    local rc=0 pkg manifest current code baseline
-    # Not `local`: the EXIT trap fires after the function returns, and this
-    # whole step runs in its own subshell, so nothing leaks.
-    versions="$(mktemp)"
-    trap 'rm -f "${versions}"' EXIT
-    x cargo semver-checks --version
+# Port of semver.yml's check: compare each package against the baseline
+# scripts/semver-baseline.sh picks. #323: that is the previous release tag
+# when it is newer than crates.io, so the row shows only breaks since the
+# last release; the row names the baseline and the saved log.
+semver_compare() {
+    local rc=0 pkg line kind ref label
+    local -a base
+    x cargo semver-checks --version || return 1
     for pkg in ${SEMVER_PKGS}; do
-        case "${pkg}" in
-            tga) manifest="Cargo.toml" ;;
-            trusty-audit) manifest="crates/trusty-audit/Cargo.toml" ;;
-            *) echo "error: unknown package '${pkg}'." >&2; return 1 ;;
+        echo "== ${pkg} =="
+        line="$(scripts/semver-baseline.sh "${pkg}")" || rc=1
+        kind="" ref="" label=""
+        IFS=$'\t' read -r kind ref label <<<"${line}"
+        echo "${pkg}: ${label:-no baseline line from scripts/semver-baseline.sh}"
+        echo "${pkg} ${label:-baseline unknown}" >>"${STEP_NOTE}"
+        case "${kind}" in
+            tag) base=(--baseline-rev "${ref}") ;;
+            version) base=(--baseline-version "${ref}") ;;
+            none) echo "SKIP ${pkg}: no baseline to compare."; continue ;;
+            *) echo "error: no usable baseline for ${pkg}." >&2; rc=1; continue ;;
         esac
-        current="$(grep -m1 -E '^version[[:space:]]*=' "${manifest}" | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
-        echo "== ${pkg} (current: ${current}) =="
-        code="$(curl -sS -A "trusty-git-analytics gate (github.com/${GH_REPO})" -o "${versions}" \
-            -w '%{http_code}' "https://crates.io/api/v1/crates/${pkg}/versions")" || code=000
-        if [[ "${code}" == "404" ]]; then
-            echo "SKIP ${pkg}: not on crates.io (never published) -- no baseline to compare."
-            continue
-        fi
-        if [[ "${code}" != "200" ]]; then
-            echo "error: crates.io answered HTTP ${code} for ${pkg}; could not read a baseline." >&2
-            rc=1
-            continue
-        fi
-        baseline="$(jq -r '.versions[] | select(.yanked == false) | select(.num | test("-") | not) | .num' "${versions}" \
-            | sort -V \
-            | awk -v cur="${current}" '
-                function verlt(a, b,   na, nb, i) {
-                  n1 = split(a, na, ".");
-                  n2 = split(b, nb, ".");
-                  for (i = 1; i <= (n1 > n2 ? n1 : n2); i++) {
-                    x = (i <= n1) ? na[i] + 0 : 0;
-                    y = (i <= n2) ? nb[i] + 0 : 0;
-                    if (x != y) return (x < y);
-                  }
-                  return 0;
-                }
-                verlt($0, cur) { best = $0 }
-                END { if (best != "") print best }
-              ')"
-        if [[ -z "${baseline}" ]]; then
-            echo "SKIP ${pkg}: no non-yanked release below ${current} -- no baseline exists."
-            continue
-        fi
-        echo "Comparing ${pkg} ${baseline} -> ${current}"
-        if ! x cargo semver-checks check-release --package "${pkg}" \
-            --baseline-version "${baseline}" --only-explicit-features; then
-            echo "error: SemVer break: ${pkg} has a breaking public-API change relative to ${baseline}." >&2
+        if ! x cargo semver-checks check-release --package "${pkg}" "${base[@]}" --only-explicit-features; then
+            echo "error: SemVer break: ${pkg} has a breaking public-API change relative to ${ref}." >&2
             rc=1
         fi
     done
+    return "${rc}"
+}
+step_semver() {
+    local rc=0
+    # #323: keep the full output (lint names, item paths) beside the row.
+    mkdir -p "$(dirname "${SEMVER_LOG}")" || return 1
+    semver_compare 2>&1 | tee "${SEMVER_LOG}" || rc=$?
+    echo "log ${SEMVER_LOG}" >>"${STEP_NOTE}"
     return "${rc}"
 }
 
@@ -409,10 +392,13 @@ SEMVER_FAILED=0
 record() { RESULTS+=("$(printf '  %-20s %-32s %s' "$2" "$1" "$3")"); }
 
 # run_step <name> <function> [report-only]
+# #323: a step may append lines to the file STEP_NOTE names; they join its
+# summary row after the time, separated by "; ". No other step writes one.
 run_step() {
-    local name="$1" fn="$2" mode="${3:-blocking}" start rc
+    local name="$1" fn="$2" mode="${3:-blocking}" start rc note line
     printf '\n==> %s\n' "${name}"
     start=${SECONDS}
+    STEP_NOTE="$(mktemp)" || { echo "gate: mktemp failed; step ${name} not run." >&2; exit 2; }
     set +e
     (
         IN_STEP=1
@@ -421,15 +407,19 @@ run_step() {
     )
     rc=$?
     set -e
+    note=""
+    while IFS= read -r line; do note="${note:+${note}; }${line}"; done <"${STEP_NOTE}"
+    rm -f "${STEP_NOTE}"
+    note="${note:+  ${note}}"
     local took="$((SECONDS - start))s"
     if [[ ${rc} -eq 0 ]]; then
-        record "${name}" PASS "${took}"
+        record "${name}" PASS "${took}${note}"
         NPASS=$((NPASS + 1))
     elif [[ "${mode}" == "report-only" ]]; then
-        record "${name}" "REPORT-ONLY(failed)" "${took}  not blocking"
+        record "${name}" "REPORT-ONLY(failed)" "${took}  not blocking${note}"
         SEMVER_FAILED=1
     else
-        record "${name}" FAIL "${took}"
+        record "${name}" FAIL "${took}${note}"
         NFAIL=$((NFAIL + 1))
     fi
 }
@@ -490,6 +480,8 @@ else
     run_step gate-selftest step_gate_selftest
 fi
 if [[ -n "${SEMVER_PKGS}" ]]; then
+    # #323: one log per run, named by time and HEAD, under the ignored target/.
+    SEMVER_LOG="target/gate-logs/semver-$(date -u +%Y%m%dT%H%M%SZ)-${HEAD_SHA:0:12}.log"
     run_step "semver-checks (${SEMVER_PKGS})" step_semver report-only
 else
     skip_step semver-checks

@@ -11,11 +11,13 @@
 # a real incident it would have caught (trusty-tools added each one in
 # response to a specific dated failure — see that workflow's comments).
 #
-# Runs cargo-semver-checks against the crate's PREVIOUS crates.io release
-# (the same "compare against the registry, not the workspace path override"
-# fix trusty-tools' file-header comment explains — a workspace `cargo check`
-# cannot see a breaking change because the local path override always pairs
-# local source with local dependency).
+# Runs cargo-semver-checks against the crate's PREVIOUS release: the newest
+# release tag below the version under test when it is newer than crates.io,
+# else the newest crates.io release below it (#323; scripts/semver-baseline.sh
+# picks it for this workflow and scripts/gate.sh alike). Never the workspace
+# path override, the fix trusty-tools' file-header comment explains: a
+# workspace `cargo check` cannot see a breaking change because the local path
+# override always pairs local source with local dependency.
 #
 # WHERE THE BLOCKING GATE LIVES: `cargo publish` for tga/trusty-audit is run
 # LOCALLY by local-ops (see docs/PUBLISHING.md), not by any workflow here, so
@@ -26,9 +28,10 @@
 # REPORT-ONLY (owner ruling: "At tga's next release, switch the semver-checks
 # CI job to report-only"; applied in the tga 10.1.0 release prep). The
 # `cargo semver-checks` output still prints in the job log, and a break adds a
-# `::warning` annotation and a step-summary line, but the job exits 0. Tool
-# errors other than a reported break (an unknown package, an empty selection)
-# still fail the job.
+# `::warning` annotation, and the step summary names each package's baseline,
+# but the job exits 0. Only an invalid selection (an unknown package typed
+# into workflow_dispatch, an empty selection) fails the job, in the select
+# step, before any comparison runs.
 name: SemVer checks
 
 on:
@@ -83,6 +86,11 @@ jobs:
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             PKGS="$INPUT_CRATE"
+            # #323: validate here, so the comparison step never exits non-zero.
+            case "$PKGS" in
+              tga | trusty-audit) ;;
+              *) echo "::error::Unknown package '${PKGS}'; expected tga or trusty-audit."; exit 1 ;;
+            esac
           elif [[ "${{ github.event_name }}" == "push" ]]; then
             case "$TAG" in
               trusty-git-analytics-v*) PKGS="tga" ;;
@@ -136,69 +144,44 @@ jobs:
           cache-directories: target/semver-checks
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # For each selected package: resolve the greatest non-yanked crates.io
-      # release BELOW its own declared Cargo.toml version (never the crate's
-      # own just-published version — trusty-tools' check_semver.sh comments
-      # document the self-comparison trap this avoids), then compare against
-      # it. A 404 (never published) is a clean skip, not a failure — there is
-      # no baseline to compare against yet.
-      - name: cargo semver-checks against the previous crates.io release
+      # #323: scripts/semver-baseline.sh picks the baseline, the same one
+      # scripts/gate.sh uses: the previous release tag (trusty-git-analytics-v*
+      # / trusty-audit-v*) when it is newer than the newest crates.io release
+      # below the declared version, else that crates.io release. On a tag push
+      # HEAD is the tagged commit, so its own tag is never the baseline. The
+      # checkout above uses fetch-depth: 0, so every tag is present; a
+      # crates.io fallback says why in the log and the step summary. A
+      # package with no baseline at all is a clean skip.
+      - name: cargo semver-checks against the previous release
         id: enforce
         if: steps.select.outputs.have_work == 'true'
         run: |
-          set -euo pipefail
+          set -uo pipefail
           for pkg in ${{ steps.select.outputs.packages }}; do
-            case "$pkg" in
-              tga)          manifest="Cargo.toml" ;;
-              trusty-audit) manifest="crates/trusty-audit/Cargo.toml" ;;
+            echo "== $pkg =="
+            LINE="$(scripts/semver-baseline.sh "$pkg")" \
+              || echo "::warning title=SemVer baseline::crates.io could not be read for ${pkg}; the baseline below comes from the release tags alone."
+            IFS=$'\t' read -r KIND REF LABEL <<<"$LINE"
+            echo "$pkg: ${LABEL:-no baseline line}"
+            case "$KIND" in
+              tag)     BASE=(--baseline-rev "$REF") ;;
+              version) BASE=(--baseline-version "$REF") ;;
+              none)
+                echo "SKIP ${pkg}: no baseline to compare."
+                echo "- ${pkg}: ${LABEL}; skipped" >> "$GITHUB_STEP_SUMMARY"
+                continue
+                ;;
               *)
-                echo "::error::Unknown package '$pkg'."
-                exit 1
+                echo "::warning title=SemVer baseline::no usable baseline for ${pkg}; not compared."
+                echo "- ${pkg}: no usable baseline; not compared" >> "$GITHUB_STEP_SUMMARY"
+                continue
                 ;;
             esac
-            CURRENT="$(grep -m1 -E '^version[[:space:]]*=' "$manifest" | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
-            echo "== $pkg (current: $CURRENT) =="
-
-            HTTP_CODE="$(curl -fsS -o /tmp/versions.json -w '%{http_code}' \
-              "https://crates.io/api/v1/crates/${pkg}/versions" || echo "000")"
-            if [[ "$HTTP_CODE" != "200" ]]; then
-              echo "SKIP ${pkg}: not found on crates.io (never published, HTTP ${HTTP_CODE}) — no baseline to compare."
-              continue
-            fi
-
-            # jq ships preinstalled on GitHub-hosted runners. Non-yanked,
-            # non-prerelease version numbers, sorted with `sort -V`; the
-            # greatest one strictly below CURRENT is the baseline (never the
-            # crate's own about-to-ship version).
-            BASELINE="$(jq -r '.versions[] | select(.yanked == false) | select(.num | test("-") | not) | .num' /tmp/versions.json \
-              | sort -V \
-              | awk -v cur="$CURRENT" '
-                  function verlt(a, b,   na, nb, i) {
-                    n1 = split(a, na, ".");
-                    n2 = split(b, nb, ".");
-                    for (i = 1; i <= (n1 > n2 ? n1 : n2); i++) {
-                      x = (i <= n1) ? na[i] + 0 : 0;
-                      y = (i <= n2) ? nb[i] + 0 : 0;
-                      if (x != y) return (x < y);
-                    }
-                    return 0;
-                  }
-                  verlt($0, cur) { best = $0 }
-                  END { if (best != "") print best }
-                ')"
-
-            if [[ -z "$BASELINE" ]]; then
-              echo "SKIP ${pkg}: no installable non-yanked release below ${CURRENT} — no baseline exists."
-              continue
-            fi
-
-            echo "Comparing ${pkg} ${BASELINE} -> ${CURRENT}"
-            if ! cargo semver-checks check-release \
-                   --package "$pkg" \
-                   --baseline-version "$BASELINE" \
-                   --only-explicit-features; then
-              echo "::warning title=SemVer break (report-only)::${pkg} has a breaking public-API change relative to ${BASELINE}. Report-only under the owner ruling recorded in this file's header; the job does not fail."
-              echo "- ${pkg} ${BASELINE} -> ${CURRENT}: semver-checks reported a break (report-only)" >> "$GITHUB_STEP_SUMMARY"
+            if cargo semver-checks check-release --package "$pkg" "${BASE[@]}" --only-explicit-features; then
+              echo "- ${pkg}: ${LABEL}; no break" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning title=SemVer break (report-only)::${pkg} has a breaking public-API change relative to ${REF}. Report-only under the owner ruling recorded in this file's header; the job does not fail."
+              echo "- ${pkg}: ${LABEL}; semver-checks reported a break (report-only)" >> "$GITHUB_STEP_SUMMARY"
             fi
           done
           # Report-only: a reported break is printed above and in the step
