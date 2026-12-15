@@ -96,6 +96,13 @@ commands:
     description: Stage 3 — generate reports from classified commits
   pr-metrics:
     description: Aggregate pull-request metrics per engineer
+  pr-commits:
+    description: Store each merged PR's commit list from local git refs (no GitHub API)
+    flags:
+      - name: repo
+        description: Only these repositories (config name or owner/name)
+      - name: no-fetch
+        description: Skip the pull-head fetch; use local refs
   profile:
     description: Longitudinal per-contributor quality profile
   install:

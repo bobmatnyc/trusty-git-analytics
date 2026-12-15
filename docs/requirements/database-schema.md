@@ -164,7 +164,7 @@ Records a path and the two line counts, never the file's contents.
 ### `pull_requests`
 
 Pull request metadata fetched from GitHub, Bitbucket, or Azure DevOps. Migration
-`0001_initial_schema.sql`, extended by `0010`, `0012`, `0022`, `0024`, and `0039`.
+`0001_initial_schema.sql`, extended by `0010`, `0012`, `0022`, `0024`, `0039`, and `0047`.
 
 | Column | Type | Nullable | Notes |
 |---|---|---|---|
@@ -183,6 +183,9 @@ Pull request metadata fetched from GitHub, Bitbucket, or Azure DevOps. Migration
 | `body_ticket_id` | TEXT | yes | Ticket reference extracted from the PR body (`0024`) |
 | `updated_at` | TEXT | yes | Provider's last-update time (RFC3339); set by the GitHub listing, NULL otherwise (`0039`) |
 | `reviews_checked_at` | TEXT | yes | When the GitHub reviewer pass last fetched and stored this PR's reviews: the PR's `updated_at` then, or the wall clock if that was NULL. NULL = never checked. The pass re-selects a PR when `updated_at` is later (`0039`, #245) |
+| `pr_commit_shas` | TEXT | yes | JSON array of the PR's commit SHAs, newest first, from local git refs: `git rev-list H --not M^1`. Written by `tga pr-commits`; NULL unless the status is `complete` or `capped` (`0047`, #329) |
+| `pr_commit_list_status` | TEXT | yes | `complete`, `capped`, `not_merged`, `head_missing`, `merge_sha_missing`, `repo_shallow`, or `no_clone` (no configured GitHub clone to read from); NULL = not yet processed. Precedence in `src/collect/pr_commit_list.rs` (`0047`, #329) |
+| `pr_commit_list_total` | INTEGER | yes | Real commit count; larger than the stored list (2000) when `capped` (`0047`, #329) |
 
 **Indexes**: UNIQUE(`provider`, `repository`, `pr_number`), INDEX(`pr_number`),
 INDEX(`state`), INDEX(`provider`, `repository`), INDEX(`provider`, `reviews_checked_at`).
@@ -1121,6 +1124,7 @@ Migrations live in `src/core/db/sql/` and are registered in
 | 44 | `0044_fact_pm_effort_low_confidence.sql` | `low_confidence` column on `fact_pm_effort` (#310) |
 | 45 | `0045_collect_run_reviewer_faults.sql` | `collect_run_reviewer_faults` table (#314) |
 | 46 | `0046_pr_reviewer_fetch_failures.sql` | `pr_reviewer_fetch_failures` table (#320) |
+| 47 | `0047_pr_commit_list.sql` | `pr_commit_shas`, `pr_commit_list_status`, `pr_commit_list_total` columns on `pull_requests` (#329) |
 
 Migrations 17 and 21 carry a `PRAGMA table_info` pre-flight guard, because a pre-release
 build may already have added their columns and SQLite has no
@@ -1129,4 +1133,4 @@ module — `v17.rs` and `v21.rs` — so their `.sql` files are read as reference
 executed. Migration 21's registry entry carries an empty `sql` string to make that
 explicit.
 
-Future migrations continue from `0046_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.
+Future migrations continue from `0047_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.

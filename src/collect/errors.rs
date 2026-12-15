@@ -86,6 +86,15 @@ pub enum CollectError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    /// A required `git fetch` failed, so the local refs may be stale (#329).
+    #[error("fetch from {remote} failed: {error}")]
+    FetchFailed {
+        /// The remote fetched from.
+        remote: String,
+        /// libgit2's error text.
+        error: String,
+    },
+
     /// A GitHub REST call returned a non-success status, with its body kept.
     ///
     /// Why (#5465): [`Self::Http`] is what `error_for_status()` produces, and it

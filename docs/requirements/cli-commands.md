@@ -227,6 +227,66 @@ Weekly PR metrics aggregation into `weekly_pr_metrics`.
 | `--weeks <N>` | 4 | |
 | `--rebuild` | false | Drop existing rows for range before inserting |
 
+### `tga pr-commits`
+
+Store each merged GitHub pull request's full commit list from the local clone
+(#329). No GitHub REST or GraphQL call: the only network use is a `git fetch`.
+Not part of `collect` or `analyze`; run it on its own after `tga collect` has
+stored the PR rows. Uses the global `--config` / `--database` flags.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--repo <REPO>` | all configured | Only these repositories: a config name (or path basename) or GitHub `owner/name`. Repeatable or comma-separated. A value that matches no configured repository is an error |
+| `--no-fetch` | false | Skip the pull-head fetch and use the refs already in each clone |
+
+For each configured repository it fetches `+refs/pull/*/head:refs/pull/*/head`
+from `origin` (never into `refs/remotes/origin/*`, so `tga collect` does not walk
+pull heads), then for every GitHub PR row of that repository writes
+`pr_commit_shas`, `pr_commit_list_status` and `pr_commit_list_total`. With merge
+SHA M (the one SHA in `commit_shas`) and H = `refs/pull/N/head`, else M^2 when M
+has two or more parents, the list is `git rev-list H --not M^1`, newest first.
+`commit_shas` is not changed.
+
+Status precedence, first match wins:
+
+1. `not_merged` — the PR is open or closed without a merge. Only rows of a
+   configured repository get it; other unmerged rows stay NULL.
+2. `no_clone` — a merged PR with no configured GitHub clone to read from: an
+   org-discovered or de-configured repository, or a provider other than GitHub
+   (no `refs/pull`). Set only on a run without `--repo`.
+3. `repo_shallow` — the clone is shallow; no list is stored.
+4. `merge_sha_missing` — no stored merge SHA, or it is not in the clone.
+5. `head_missing` — no pull ref and no M^2.
+6. `capped` — more than 2000 commits: the first 2000 are stored, the total is the real count.
+7. `complete` — the whole list is stored.
+
+A stored `complete` or `capped` list is never replaced by `no_clone` (a
+repository that loses its clone config keeps its last list), and never by
+`head_missing` unless the pull-head fetch succeeded in this run (`--no-fetch`,
+or a clone with no `origin`, keeps it). Those rows are counted as
+"stored list(s) kept".
+
+Without `--repo`, the summary ends with `unresolved_merged=N`: merged PRs of any
+provider whose status is still NULL. After a run with no failures it is 0; a
+non-zero value is also logged as a warning.
+
+A repository that cannot be opened or whose fetch fails, and a PR whose
+computation or write fails, is logged as a warning and keeps its stored values;
+the other repositories and PRs still run. A row is only written when a value
+changes, so a re-run over unchanged refs changes 0 rows. Two configured
+repositories that resolve to the same `owner/name` (ignoring case) run once,
+with a warning. It prints one line:
+
+```text
+pr-commits: 3 repo(s), 412 PR(s): 380 complete, 1 capped, 22 not_merged, 4 head_missing, 5 merge_sha_missing, 0 repo_shallow, 9 no_clone; 37 row(s) changed; 0 stored list(s) kept; 0 PR(s) failed; 0 repo(s) failed; unresolved_merged=0
+```
+
+Exit status: 0 when every repository and PR succeeded. 1 when any repository or
+PR failed; the summary is still printed and every other repository and PR was
+still written first. 1 also when the config or database cannot be used, or a
+`--repo` value matches no configured repository. tga has no distinct exit code
+for partial failure; read the summary line to tell the cases apart.
+
 ### `tga linear sync`
 
 Bulk-sync Linear issues into `linear_issues` and `work_items` (#7139, #190).
