@@ -17,18 +17,23 @@
 //! first that applies wins:
 //!
 //! 1. `not_merged` — `state` is not `merged` and `merged_at` is NULL. Needs no
-//!    clone data, so it is decided first.
-//! 2. `repo_shallow` — the clone is shallow. History is cut, so a merge SHA
+//!    clone data, so it is decided first. Only rows of a configured
+//!    repository get it; other unmerged rows stay NULL.
+//! 2. `no_clone` — a merged PR with no configured GitHub clone to read from:
+//!    an org-discovered or de-configured repository, or a provider other than
+//!    GitHub (no `refs/pull`). Set by [`mark_no_clone`] on a run without
+//!    `--repo`. It never replaces a stored `complete` or `capped` list.
+//! 3. `repo_shallow` — the clone is shallow. History is cut, so a merge SHA
 //!    may look missing and any list may be truncated; no list is stored.
-//! 3. `merge_sha_missing` — `commit_shas` does not hold exactly one valid SHA,
+//! 4. `merge_sha_missing` — `commit_shas` does not hold exactly one valid SHA,
 //!    or that SHA is not a commit in the clone.
-//! 4. `head_missing` — no `refs/pull/N/head`, and the merge commit has fewer
+//! 5. `head_missing` — no `refs/pull/N/head`, and the merge commit has fewer
 //!    than two parents (no `M^2` to fall back on).
-//! 5. `capped` — `git rev-list H --not M^1` yields more than the cap; the
+//! 6. `capped` — `git rev-list H --not M^1` yields more than the cap; the
 //!    first `cap` SHAs are stored and `total` is the real count.
-//! 6. `complete` — otherwise; the whole list is stored.
+//! 7. `complete` — otherwise; the whole list is stored.
 //!
-//! Statuses 1 to 4 store a NULL list and a NULL total.
+//! Statuses 1 to 5 store a NULL list and a NULL total.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -69,17 +74,20 @@ pub enum CommitListStatus {
     MergeShaMissing,
     /// The clone is shallow; no list is computed.
     RepoShallow,
+    /// A merged PR with no configured GitHub clone to read from.
+    NoClone,
 }
 
 impl CommitListStatus {
     /// Every status, in the order the summary prints them.
-    pub const ALL: [CommitListStatus; 6] = [
+    pub const ALL: [CommitListStatus; 7] = [
         Self::Complete,
         Self::Capped,
         Self::NotMerged,
         Self::HeadMissing,
         Self::MergeShaMissing,
         Self::RepoShallow,
+        Self::NoClone,
     ];
 
     /// The column value.
@@ -91,6 +99,7 @@ impl CommitListStatus {
             Self::HeadMissing => "head_missing",
             Self::MergeShaMissing => "merge_sha_missing",
             Self::RepoShallow => "repo_shallow",
+            Self::NoClone => "no_clone",
         }
     }
 }
@@ -138,6 +147,11 @@ pub struct PrRow {
 /// `git rev-list H --not M^1` in topological then time order, newest first,
 /// where H is `refs/pull/N/head`, else `M^2` when M has two or more parents.
 /// A root merge commit (no parents) hides nothing.
+///
+/// The order is libgit2's `TOPOLOGICAL | TIME`, not plain `git rev-list`'s.
+/// Under committer clock skew the two can order commits differently. The set
+/// of SHAs is the same; only which [`PR_COMMIT_LIST_CAP`] commits a `capped`
+/// list keeps can differ.
 /// Test: `pr_commit_list_tests` (one test per status, plus the M^2 fallback).
 ///
 /// # Errors
@@ -329,9 +343,20 @@ pub struct RunSummary {
     pub rows_changed: usize,
     /// Computed PRs per status, changed or not.
     pub by_status: BTreeMap<CommitListStatus, usize>,
+    /// #329: stored `complete` or `capped` lists kept over a computed
+    /// `head_missing` (no successful fetch) or `no_clone`.
+    pub lists_kept: usize,
+    /// #329: merged PRs (any provider) with a NULL status after the run, from
+    /// [`count_unresolved_merged`]; `None` when the run was scoped by `--repo`.
+    pub unresolved_merged: Option<usize>,
 }
 
 impl RunSummary {
+    /// True when any repository or PR failed (#329: the command exits non-zero).
+    pub fn has_failures(&self) -> bool {
+        self.failed_prs > 0 || !self.failed_repos.is_empty()
+    }
+
     /// One line: every status count, the rows changed and the failures.
     pub fn render(&self) -> String {
         let statuses = CommitListStatus::ALL
@@ -345,12 +370,17 @@ impl RunSummary {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let unresolved = self
+            .unresolved_merged
+            .map(|n| format!("; unresolved_merged={n}"))
+            .unwrap_or_default();
         format!(
             "pr-commits: {} repo(s), {} PR(s): {statuses}; {} row(s) changed; \
-             {} PR(s) failed; {} repo(s) failed",
+             {} stored list(s) kept; {} PR(s) failed; {} repo(s) failed{unresolved}",
             self.repos_processed,
             self.prs_examined,
             self.rows_changed,
+            self.lists_kept,
             self.failed_prs,
             self.failed_repos.len()
         )
@@ -362,15 +392,18 @@ impl RunSummary {
 /// Why: #329 — a weekly job needs the lists for a repo subset, and one bad
 /// repository or PR must not stop the rest.
 /// What: per target, opens the clone, fetches [`PULL_HEAD_REFSPEC`] when
-/// `opts.fetch` (a failed fetch fails the repository, so stale refs never
-/// downgrade stored lists; a remote that does not exist is skipped and local
-/// refs are used), reads `is_shallow()` once, then computes and stores each
-/// PR. A repository failure is logged with `warn!`, recorded in
+/// `opts.fetch` (a failed fetch fails the repository; a remote that does not
+/// exist is skipped and local refs are used), reads `is_shallow()` once, then
+/// computes and stores each PR. When no fetch ran successfully (`--no-fetch`
+/// or the `Skipped` path), a computed `head_missing` never replaces a stored
+/// `complete` or `capped` list: the list is kept and counted in
+/// `lists_kept`, since a pull ref absent locally may still exist upstream. A repository failure is logged with `warn!`, recorded in
 /// `failed_repos`, and its rows are not touched. A PR failure is logged with
 /// `warn!`, counted in `failed_prs`, and its row keeps its prior values.
 /// Test: `pr_commit_list_tests::a_failed_repo_keeps_prior_values_and_others_run`,
 /// `pr_commit_list_tests::a_failed_write_keeps_prior_values_and_others_run`,
-/// `pr_commit_list_tests::a_rerun_with_unchanged_refs_changes_no_rows`.
+/// `pr_commit_list_tests::a_rerun_with_unchanged_refs_changes_no_rows`,
+/// `pr_commit_list_tests::without_a_fetch_head_missing_keeps_a_stored_list`.
 pub fn run(conn: &Connection, targets: &[RepoTarget], opts: &RunOptions) -> RunSummary {
     let mut summary = RunSummary::default();
     for target in targets {
@@ -395,6 +428,8 @@ fn run_repo(
     summary: &mut RunSummary,
 ) -> Result<()> {
     let repo = Repository::open(&target.path)?;
+    // #329: only a successful fetch may downgrade a stored list.
+    let mut fetched = false;
     if opts.fetch {
         match fetch_refspecs(
             &repo,
@@ -408,17 +443,32 @@ fn run_repo(
             FetchOutcome::Skipped { reason } => {
                 info!(repo = %target.name, %reason, "pr-commits: fetch skipped; using local refs");
             }
-            _ => {}
+            _ => fetched = true,
         }
     }
     let shallow = repo.is_shallow();
     let rows = load_pr_rows(conn, &target.slug)?;
     summary.prs_examined += rows.len();
     for pr in &rows {
-        let stored = compute_commit_list(&repo, shallow, pr, opts.cap)
-            .and_then(|list| store_commit_list(conn, pr.id, &list).map(|n| (list.status, n)));
+        let stored = compute_commit_list(&repo, shallow, pr, opts.cap).and_then(|list| {
+            if !fetched
+                && list.status == CommitListStatus::HeadMissing
+                && has_stored_list(conn, pr.id)?
+            {
+                return Ok(None);
+            }
+            store_commit_list(conn, pr.id, &list).map(|n| Some((list.status, n)))
+        });
         match stored {
-            Ok((status, changed)) => {
+            Ok(None) => {
+                info!(
+                    repo = %target.name,
+                    pr = pr.pr_number,
+                    "pr-commits: pull ref missing without a fetch; stored list kept"
+                );
+                summary.lists_kept += 1;
+            }
+            Ok(Some((status, changed))) => {
                 *summary.by_status.entry(status).or_insert(0) += 1;
                 summary.rows_changed += changed;
             }
@@ -432,6 +482,94 @@ fn run_repo(
                 summary.failed_prs += 1;
             }
         }
+    }
+    Ok(())
+}
+
+/// Whether row `id` holds a `complete` or `capped` list.
+fn has_stored_list(conn: &Connection, id: i64) -> Result<bool> {
+    let status: Option<String> = conn.query_row(
+        "SELECT pr_commit_list_status FROM pull_requests WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(matches!(status.as_deref(), Some("complete" | "capped")))
+}
+
+/// Merged PRs of any provider whose `pr_commit_list_status` is still NULL.
+///
+/// Why: #329 review — a merged PR outside every configured repository (an
+/// unconfigured slug, another provider) is never processed, and nothing said
+/// so. What: counts rows with `state = 'merged'` or `merged_at` set and a
+/// NULL status.
+/// Test: `pr_commit_list_tests::unresolved_merged_counts_unprocessed_merged_prs`.
+///
+/// # Errors
+///
+/// [`CollectError::Db`] on a query failure.
+pub fn count_unresolved_merged(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pull_requests \
+         WHERE (state = 'merged' OR merged_at IS NOT NULL) \
+           AND pr_commit_list_status IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Mark every merged PR outside `covered` as `no_clone` (#329).
+///
+/// Why: Architect ruling (option B) — a merged PR whose repository has no
+/// configured GitHub clone must not stay NULL, so the residual NULL count of
+/// [`count_unresolved_merged`] is 0 after a full run.
+/// What: `covered` is the `owner/name` of every configured repository with a
+/// clone, compared ignoring case. A merged row is outside it when its
+/// provider is not `github` or its repository is not in `covered`. Such a
+/// row gets `no_clone` with a NULL list and total, unless it holds a
+/// `complete` or `capped` list (kept, counted in `lists_kept`). The write is
+/// skipped when the row already holds those values, so a re-run changes 0
+/// rows. Run only without `--repo`, after [`run`].
+/// Test: `pr_commit_list_tests::no_clone_leaves_no_merged_pr_unresolved`.
+///
+/// # Errors
+///
+/// [`CollectError::Db`] or [`CollectError::Json`]; rows already written stay.
+pub fn mark_no_clone(
+    conn: &Connection,
+    covered: &[String],
+    summary: &mut RunSummary,
+) -> Result<()> {
+    let covered: std::collections::HashSet<String> =
+        covered.iter().map(|s| s.to_lowercase()).collect();
+    let mut stmt = conn.prepare(
+        "SELECT id, provider, repository, pr_commit_list_status FROM pull_requests \
+         WHERE state = 'merged' OR merged_at IS NOT NULL",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let list = CommitList::without_list(CommitListStatus::NoClone);
+    for (id, provider, repository, status) in rows {
+        if provider == "github" && covered.contains(&repository.to_lowercase()) {
+            continue;
+        }
+        if matches!(status.as_deref(), Some("complete" | "capped")) {
+            summary.lists_kept += 1;
+            continue;
+        }
+        summary.rows_changed += store_commit_list(conn, id, &list)?;
+        *summary
+            .by_status
+            .entry(CommitListStatus::NoClone)
+            .or_insert(0) += 1;
     }
     Ok(())
 }

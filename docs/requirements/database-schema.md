@@ -184,7 +184,7 @@ Pull request metadata fetched from GitHub, Bitbucket, or Azure DevOps. Migration
 | `updated_at` | TEXT | yes | Provider's last-update time (RFC3339); set by the GitHub listing, NULL otherwise (`0039`) |
 | `reviews_checked_at` | TEXT | yes | When the GitHub reviewer pass last fetched and stored this PR's reviews: the PR's `updated_at` then, or the wall clock if that was NULL. NULL = never checked. The pass re-selects a PR when `updated_at` is later (`0039`, #245) |
 | `pr_commit_shas` | TEXT | yes | JSON array of the PR's commit SHAs, newest first, from local git refs: `git rev-list H --not M^1`. Written by `tga pr-commits`; NULL unless the status is `complete` or `capped` (`0047`, #329) |
-| `pr_commit_list_status` | TEXT | yes | `complete`, `capped`, `not_merged`, `head_missing`, `merge_sha_missing`, or `repo_shallow`; NULL = not yet processed. Precedence in `src/collect/pr_commit_list.rs` (`0047`, #329) |
+| `pr_commit_list_status` | TEXT | yes | `complete`, `capped`, `not_merged`, `head_missing`, `merge_sha_missing`, `repo_shallow`, or `no_clone` (no configured GitHub clone to read from); NULL = not yet processed. Precedence in `src/collect/pr_commit_list.rs` (`0047`, #329) |
 | `pr_commit_list_total` | INTEGER | yes | Real commit count; larger than the stored list (2000) when `capped` (`0047`, #329) |
 
 **Indexes**: UNIQUE(`provider`, `repository`, `pr_number`), INDEX(`pr_number`),

@@ -249,25 +249,43 @@ has two or more parents, the list is `git rev-list H --not M^1`, newest first.
 
 Status precedence, first match wins:
 
-1. `not_merged` — the PR is open or closed without a merge.
-2. `repo_shallow` — the clone is shallow; no list is stored.
-3. `merge_sha_missing` — no stored merge SHA, or it is not in the clone.
-4. `head_missing` — no pull ref and no M^2.
-5. `capped` — more than 2000 commits: the first 2000 are stored, the total is the real count.
-6. `complete` — the whole list is stored.
+1. `not_merged` — the PR is open or closed without a merge. Only rows of a
+   configured repository get it; other unmerged rows stay NULL.
+2. `no_clone` — a merged PR with no configured GitHub clone to read from: an
+   org-discovered or de-configured repository, or a provider other than GitHub
+   (no `refs/pull`). Set only on a run without `--repo`.
+3. `repo_shallow` — the clone is shallow; no list is stored.
+4. `merge_sha_missing` — no stored merge SHA, or it is not in the clone.
+5. `head_missing` — no pull ref and no M^2.
+6. `capped` — more than 2000 commits: the first 2000 are stored, the total is the real count.
+7. `complete` — the whole list is stored.
+
+A stored `complete` or `capped` list is never replaced by `no_clone` (a
+repository that loses its clone config keeps its last list), and never by
+`head_missing` unless the pull-head fetch succeeded in this run (`--no-fetch`,
+or a clone with no `origin`, keeps it). Those rows are counted as
+"stored list(s) kept".
+
+Without `--repo`, the summary ends with `unresolved_merged=N`: merged PRs of any
+provider whose status is still NULL. After a run with no failures it is 0; a
+non-zero value is also logged as a warning.
 
 A repository that cannot be opened or whose fetch fails, and a PR whose
 computation or write fails, is logged as a warning and keeps its stored values;
 the other repositories and PRs still run. A row is only written when a value
-changes, so a re-run over unchanged refs changes 0 rows. It prints one line and
-exits 0:
+changes, so a re-run over unchanged refs changes 0 rows. Two configured
+repositories that resolve to the same `owner/name` (ignoring case) run once,
+with a warning. It prints one line:
 
 ```text
-pr-commits: 3 repo(s), 412 PR(s): 380 complete, 1 capped, 22 not_merged, 4 head_missing, 5 merge_sha_missing, 0 repo_shallow; 37 row(s) changed; 0 PR(s) failed; 0 repo(s) failed
+pr-commits: 3 repo(s), 412 PR(s): 380 complete, 1 capped, 22 not_merged, 4 head_missing, 5 merge_sha_missing, 0 repo_shallow, 9 no_clone; 37 row(s) changed; 0 stored list(s) kept; 0 PR(s) failed; 0 repo(s) failed; unresolved_merged=0
 ```
 
-It exits non-zero only when the config or database cannot be used, or a
-`--repo` value matches no configured repository.
+Exit status: 0 when every repository and PR succeeded. 1 when any repository or
+PR failed; the summary is still printed and every other repository and PR was
+still written first. 1 also when the config or database cannot be used, or a
+`--repo` value matches no configured repository. tga has no distinct exit code
+for partial failure; read the summary line to tell the cases apart.
 
 ### `tga linear sync`
 

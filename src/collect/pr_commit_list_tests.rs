@@ -500,3 +500,76 @@ fn fetch_writes_pull_heads_outside_remote_tracking_refs() {
     assert!(leaked.is_empty(), "pull heads leaked: {leaked:?}");
     assert_eq!(read(conn, id).2.as_deref(), Some("complete"));
 }
+
+/// Why: #329 review — a pull ref absent locally may still exist upstream, so
+/// without a successful fetch a stored `complete` list is never replaced by
+/// `head_missing`. Test: this test (fails against a9efdd1).
+#[test]
+fn without_a_fetch_head_missing_keeps_a_stored_list() {
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    let targets = [target("widgets", fx.path(), SLUG)];
+    run(conn, &targets, &offline());
+    let before = read(conn, id);
+    assert_eq!(before.2.as_deref(), Some("complete"));
+
+    fx.repo
+        .find_reference("refs/pull/1/head")
+        .expect("ref")
+        .delete()
+        .expect("delete ref");
+    run(conn, &targets, &offline());
+    assert_eq!(read(conn, id), before, "the stored list survives");
+}
+
+/// Why: Architect ruling (option B) — after a full run without `--repo`,
+/// no merged PR is left NULL; `no_clone` covers other repos and providers,
+/// never replaces a stored list, and a re-run changes 0 rows.
+/// Test: this test.
+#[test]
+fn no_clone_leaves_no_merged_pr_unresolved() {
+    use super::pr_commit_list::{count_unresolved_merged, mark_no_clone};
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let local = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    let other = insert_pr(conn, "acme/elsewhere", 2, Some(fx.m2));
+    let kept = insert_pr(conn, "acme/elsewhere", 3, Some(fx.m3));
+    set_prior(conn, kept);
+    let open = insert_pr(conn, "acme/elsewhere", 4, None);
+    let bitbucket = insert_pr(conn, SLUG, 5, Some(fx.s1));
+    conn.execute(
+        "UPDATE pull_requests SET provider = 'bitbucket' WHERE id = ?1",
+        [bitbucket],
+    )
+    .expect("provider");
+    assert_eq!(count_unresolved_merged(conn).expect("count"), 3);
+
+    let covered = vec!["ACME/widgets".to_string()];
+    let mut summary = run(conn, &[target("widgets", fx.path(), SLUG)], &offline());
+    mark_no_clone(conn, &covered, &mut summary).expect("mark");
+    assert_eq!(count_unresolved_merged(conn).expect("count"), 0);
+    assert_eq!(summary.by_status.get(&CommitListStatus::NoClone), Some(&2));
+    assert_eq!(summary.lists_kept, 1);
+    assert_eq!(read(conn, local).2.as_deref(), Some("complete"));
+    for id in [other, bitbucket] {
+        let row = read(conn, id);
+        assert_eq!(
+            (row.1, row.2.as_deref(), row.3),
+            (None, Some("no_clone"), None)
+        );
+    }
+    assert_eq!(read(conn, kept), prior(&format!("[\"{}\"]", fx.m3)));
+    assert_eq!(
+        read(conn, open).2,
+        None,
+        "an unmerged PR outside a clone stays NULL"
+    );
+
+    let mut again = run(conn, &[target("widgets", fx.path(), SLUG)], &offline());
+    mark_no_clone(conn, &covered, &mut again).expect("mark again");
+    assert_eq!(again.rows_changed, 0, "a re-run changes no rows");
+    assert!(again.render().contains("no_clone"), "{}", again.render());
+}

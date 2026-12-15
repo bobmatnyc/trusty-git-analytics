@@ -15,7 +15,10 @@ use clap::Args;
 
 use tga::collect::github::repo_resolver::resolve_repo_slug;
 use tga::collect::pm_adapter::scope::repo_label;
-use tga::collect::pr_commit_list::{run as run_lists, RepoTarget, RunOptions, PR_COMMIT_LIST_CAP};
+use tga::collect::pr_commit_list::{
+    count_unresolved_merged, mark_no_clone, run as run_lists, RepoTarget, RunOptions, RunSummary,
+    PR_COMMIT_LIST_CAP,
+};
 use tga::core::config::{expand_path, Config};
 use tga::core::db::Database;
 
@@ -58,16 +61,27 @@ pub struct PrCommitsArgs {
 /// `github_repo`, `origin`, or org + name as the PR fetcher does), keeps the
 /// `--repo` subset, and runs the pass with each repository's
 /// `fetch_timeout_secs`. A selected repository with no resolvable slug is
-/// logged and counted as failed. Prints one summary line to stdout.
+/// logged and counted as failed. Two configured repositories with the same
+/// slug run once. Without `--repo`,
+/// merged PRs with no configured GitHub clone get `no_clone`, then those
+/// still holding a NULL status are counted, logged and printed as
+/// `unresolved_merged=N`. Prints
+/// one summary line to stdout.
 /// Test: `tests::select_scopes_by_name_and_slug`,
-/// `tests::an_unknown_repo_filter_is_an_error`.
+/// `tests::an_unknown_repo_filter_is_an_error`,
+/// `tests::dedup_by_slug_keeps_the_first_target`,
+/// `tests::any_failure_is_an_error_after_the_summary`.
 ///
 /// # Errors
 ///
 /// A `--repo` value that matches no configured repository; a malformed
-/// `github_repo` in the config.
+/// `github_repo` in the config; and, after every repository has run and the
+/// summary is printed, any failed repository or PR (#329: exit 1).
 pub fn run(config: Config, db: &Database, args: PrCommitsArgs) -> anyhow::Result<()> {
     let (targets, unresolved) = resolve_targets(&config)?;
+    let targets = dedup_by_slug(targets);
+    // #329: every configured clone's slug, before `--repo` narrows the list.
+    let covered: Vec<String> = targets.iter().map(|t| t.slug.clone()).collect();
     let (targets, unresolved) = select(targets, unresolved, &args.repos)?;
     let opts = RunOptions {
         fetch: !args.no_fetch,
@@ -81,8 +95,54 @@ pub fn run(config: Config, db: &Database, args: PrCommitsArgs) -> anyhow::Result
             .failed_repos
             .push((name, "no GitHub owner/name resolves".to_string()));
     }
+    // #329: a merged PR no configured clone covers gets `no_clone`; the
+    // residual NULL count is the check that nothing was missed.
+    if args.repos.is_empty() {
+        mark_no_clone(db.connection(), &covered, &mut summary)?;
+        let n = count_unresolved_merged(db.connection())?;
+        if n > 0 {
+            tracing::warn!(
+                unresolved_merged = n,
+                "pr-commits: merged PRs with no commit-list status after the run"
+            );
+        }
+        summary.unresolved_merged = Some(n);
+    }
     println!("{}", summary.render());
+    outcome(&summary)
+}
+
+/// `Err` when any repository or PR failed, so a scheduled job sees it (#329).
+fn outcome(summary: &RunSummary) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !summary.has_failures(),
+        "pr-commits: {} repo(s) and {} PR(s) failed; their stored values were kept",
+        summary.failed_repos.len(),
+        summary.failed_prs
+    );
     Ok(())
+}
+
+/// Drop a target whose slug (ignoring case) an earlier target already has.
+///
+/// #329: matches the PR fetcher's case-insensitive dedup (#266), so one
+/// repository is not fetched and written twice.
+fn dedup_by_slug(targets: Vec<RepoTarget>) -> Vec<RepoTarget> {
+    let mut seen = std::collections::HashSet::new();
+    targets
+        .into_iter()
+        .filter(|t| {
+            let fresh = seen.insert(t.slug.to_lowercase());
+            if !fresh {
+                tracing::warn!(
+                    repo = %t.name,
+                    slug = %t.slug,
+                    "pr-commits: repository resolves to an already-listed GitHub repo; skipped"
+                );
+            }
+            fresh
+        })
+        .collect()
 }
 
 /// Every configured repository with a resolvable slug, plus the labels of
@@ -191,5 +251,34 @@ mod tests {
         let err =
             select(vec![target("api", "acme/api")], vec![], &["nope".into()]).expect_err("error");
         assert!(err.to_string().contains("nope"), "{err}");
+    }
+
+    /// Why: #329 review — two config entries for one GitHub repo run once.
+    /// Test: this test.
+    #[test]
+    fn dedup_by_slug_keeps_the_first_target() {
+        let got = dedup_by_slug(vec![
+            target("api", "acme/api"),
+            target("api-mirror", "ACME/API"),
+            target("web", "acme/web"),
+        ]);
+        assert_eq!(names(&got), ["api", "web"]);
+    }
+
+    /// Why: #329 review — a failed repo or PR exits non-zero; a clean run is Ok.
+    /// Test: this test.
+    #[test]
+    fn any_failure_is_an_error_after_the_summary() {
+        assert!(outcome(&RunSummary::default()).is_ok());
+        let pr = RunSummary {
+            failed_prs: 1,
+            ..RunSummary::default()
+        };
+        assert!(outcome(&pr).is_err());
+        let repo = RunSummary {
+            failed_repos: vec![("api".into(), "boom".into())],
+            ..RunSummary::default()
+        };
+        assert!(outcome(&repo).is_err());
     }
 }

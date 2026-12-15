@@ -11,7 +11,9 @@
 --     `git rev-list H --not M^1`, where M is the merge SHA and H is
 --     `refs/pull/N/head` (else M^2 when M has two or more parents).
 --   * `pr_commit_list_status` is one of complete, capped, not_merged,
---     head_missing, merge_sha_missing, repo_shallow. The precedence between
+--     head_missing, merge_sha_missing, repo_shallow, no_clone. `no_clone`
+--     means no configured GitHub clone to read from (an org-discovered or
+--     de-configured repository, or a provider other than GitHub). The precedence between
 --     them is documented in `src/collect/pr_commit_list.rs`.
 --   * `pr_commit_list_total` is the real list length. For `capped` the list
 --     holds the first 2000 SHAs and the total is larger.
