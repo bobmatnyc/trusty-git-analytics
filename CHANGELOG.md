@@ -6,11 +6,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## [10.15.0] — 2026-12-15
+
+### Added
+
+- `tga pr-commits` stores each merged GitHub pull request's full commit list in `pull_requests.pr_commit_shas`, with `pr_commit_list_status` (`complete`, `capped`, `not_merged`, `head_missing`, `merge_sha_missing`, `repo_shallow`, `no_clone`) and `pr_commit_list_total` (migration v47). The list is `git rev-list H --not M^1` from the local clone, where H is `refs/pull/N/head` (else M^2 for a merge commit), so squash and rebase merges get their author commits with no GitHub API call. Pull heads are fetched with `+refs/pull/*/head:refs/pull/*/head`, never into `refs/remotes/origin/*`; `--no-fetch` uses local refs and `--repo` scopes the run. Without `--repo`, a merged PR with no configured GitHub clone to read from (an org-discovered or de-configured repository, or another provider) gets `no_clone`, and the summary prints `unresolved_merged=N`, the merged PRs still without a status. A stored `complete` or `capped` list is never replaced by `no_clone`, nor by `head_missing` when no fetch ran. A failed repository or PR keeps its stored values and makes the command exit 1 after every repository has run. A re-run over unchanged refs changes no rows (Refs #329).
 
 ### Fixed
 
 - A GitHub pull request whose reviewer fetch answers HTTP 403 or 404 no longer takes a `review_fetch_max_prs` slot on every run. The reviewer pass records it in the new `pr_reviewer_fetch_failures` table (migration v46) and skips it for 10 days, so older pull requests behind a block of always-failing ones get fetched. From 10 days after the failure it is selectable again: with weekly runs 6 to 8 days apart the next run skips it and the run after it is selectable again; with daily runs it is selectable again at the first selection at or after `failed_at` + 10 days (`failed_at` is the reviewer pass's start clock, so the day-10 or day-11 run). A successful fetch deletes the record. A 403 that is a rate limit (rate-limit headers, or a body naming a rate limit, as GitHub's header-less secondary-rate-limit 403 does) is not held and is retried next run. With `review_fetch_max_prs: 0`, under `--force-refresh-prs`, and for every other failure (5xx, 401, 410, transport, rate limit) selection is unchanged. The per-run counts in `collect_run_reviewer_faults` still count every failed fetch. If the record cannot be written, the reviewer stage fails and names the pull requests (#320).
+
+### Changed
+
+- The semver-checks step of `scripts/gate.sh` and `.github/workflows/semver.yml` now compares each package against its previous release tag (`trusty-git-analytics-v*`, `trusty-audit-v*`) when that tag is newer than the newest crates.io release below the version under test, so it reports only breaks since the last release. A commit tagged with its own version compares against the tag before it. `scripts/semver-baseline.sh` picks the baseline for both; versions order numerically. When no tag is usable (a shallow clone, no tag in the clone) the crates.io release is used and the summary says why. The gate's row names the baseline and the file under `target/gate-logs/` that holds the step's full output. The step stays report-only (Refs #323).
 
 ## [10.14.0] — 2026-12-07
 
