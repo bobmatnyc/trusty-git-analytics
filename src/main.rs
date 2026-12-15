@@ -34,6 +34,7 @@ use crate::commands::eval::EvalArgs;
 use crate::commands::inspect::InspectArgs;
 use crate::commands::install::InstallArgs;
 use crate::commands::override_cmd::OverrideArgs;
+use crate::commands::pr_commits::PrCommitsArgs;
 use crate::commands::pr_metrics::PrMetricsArgs;
 use crate::commands::profile::ProfileArgs;
 use crate::commands::rules::RulesArgs;
@@ -130,6 +131,8 @@ enum Commands {
     Report(ReportArgs),
     /// Aggregate pull-request metrics per engineer.
     PrMetrics(PrMetricsArgs),
+    /// Store each merged GitHub PR's full commit list from local git refs (#329).
+    PrCommits(PrCommitsArgs),
     /// Longitudinal per-contributor quality profile (#5465).
     Profile(ProfileArgs),
     /// Interactive configuration wizard for first-time setup.
@@ -351,7 +354,11 @@ async fn run() -> anyhow::Result<()> {
     // check is throttled to once per 24 h (on-disk cache) so on a typical run
     // this costs only a sub-millisecond cache file read.
     // #272: `correlate` is the local-only scheduled pass; it makes no network call.
-    if !matches!(cli.command, Commands::Config(_) | Commands::Correlate(_)) {
+    // #329: `pr-commits` makes no API call; its only network use is a git fetch.
+    if !matches!(
+        cli.command,
+        Commands::Config(_) | Commands::Correlate(_) | Commands::PrCommits(_)
+    ) {
         if let Some(info) = trusty_common::update::check_throttled(
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION"),
@@ -503,6 +510,7 @@ async fn run() -> anyhow::Result<()> {
         Commands::Classify(args) => commands::classify::run(config, &mut db, args).await?,
         Commands::Report(args) => commands::report::run(config, &db, args)?,
         Commands::PrMetrics(args) => commands::pr_metrics::run(config, &db, args)?,
+        Commands::PrCommits(args) => commands::pr_commits::run(config, &db, args)?,
         Commands::Aliases(args) => commands::aliases::run(config, &mut db, args)?,
         Commands::Backfill(args) => commands::backfill::run(config, &mut db, args).await?,
         Commands::Override(args) => commands::override_cmd::run(config, &mut db, args)?,

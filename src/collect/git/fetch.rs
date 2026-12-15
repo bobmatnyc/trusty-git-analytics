@@ -72,9 +72,42 @@ pub fn fetch_remote_with_outcome(repo: &Repository, remote_name: &str) -> Result
     fetch_once(repo, remote_name)
 }
 
+/// Fetch only `refspecs` from `remote_name`, bounded by `timeout`.
+///
+/// Why: #329 fetches pull heads (`+refs/pull/*/head:refs/pull/*/head`) into
+/// their own namespace, never into `refs/remotes/origin/*`, so the commit
+/// extractor's ref walk never sees them.
+/// What: the [`fetch_remote_with_outcome`] fetch with explicit refspecs in
+/// place of the remote's configured ones, under the timeout lock (#286). A
+/// missing remote is `Skipped`; a git2 failure is `Failed`, not an error.
+/// Test: `pr_commit_list_tests::fetch_writes_pull_heads_outside_remote_tracking_refs`.
+///
+/// # Errors
+///
+/// [`crate::collect::CollectError::Git`] when the libgit2 timeout options
+/// cannot be read or set.
+pub fn fetch_refspecs(
+    repo: &Repository,
+    remote_name: &str,
+    refspecs: &[&str],
+    timeout: Option<Duration>,
+) -> Result<FetchOutcome> {
+    let _timeout_guard = apply_fetch_timeout(timeout)?;
+    fetch_once_with(repo, remote_name, refspecs)
+}
+
 /// One `remote.fetch` with no timeout handling; the caller holds the lock
 /// returned by [`apply_fetch_timeout`] for its duration (#286).
 fn fetch_once(repo: &Repository, remote_name: &str) -> Result<FetchOutcome> {
+    fetch_once_with(repo, remote_name, &[])
+}
+
+/// [`fetch_once`] with explicit `refspecs`; empty means the configured ones.
+fn fetch_once_with(
+    repo: &Repository,
+    remote_name: &str,
+    refspecs: &[&str],
+) -> Result<FetchOutcome> {
     let mut remote = match repo.find_remote(remote_name) {
         Ok(r) => r,
         Err(e) => {
@@ -113,7 +146,8 @@ fn fetch_once(repo: &Repository, remote_name: &str) -> Result<FetchOutcome> {
     fetch_options.remote_callbacks(callbacks);
 
     // Fetch with default refspecs (empty slice == use configured refspecs).
-    match remote.fetch(&[] as &[&str], Some(&mut fetch_options), None) {
+    // #329: or with the caller's explicit refspecs.
+    match remote.fetch(refspecs, Some(&mut fetch_options), None) {
         Ok(()) => {
             info!(remote = remote_name, "fetch succeeded");
             Ok(FetchOutcome::Success {

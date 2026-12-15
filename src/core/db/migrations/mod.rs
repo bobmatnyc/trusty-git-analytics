@@ -27,6 +27,10 @@ mod v45_tests;
 #[cfg(test)]
 #[path = "v46_tests.rs"]
 mod v46_tests;
+// #329: migration v47 tests (`pull_requests` commit-list columns).
+#[cfg(test)]
+#[path = "v47_tests.rs"]
+mod v47_tests;
 
 use rusqlite::Connection;
 use tracing::{debug, info};
@@ -320,6 +324,13 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 46,
         name: "pr_reviewer_fetch_failures",
         sql: include_str!("../sql/0046_pr_reviewer_fetch_failures.sql"),
+    },
+    // #329: per-PR commit list from local git refs; additive, see the SQL
+    // file header.
+    Migration {
+        version: 47,
+        name: "pr_commit_list",
+        sql: include_str!("../sql/0047_pr_commit_list.sql"),
     },
 ];
 

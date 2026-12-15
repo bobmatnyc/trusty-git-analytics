@@ -1,0 +1,502 @@
+//! Tests for [`super::pr_commit_list`] (#329) on fixture repositories built
+//! with git2 in a temp dir. No network: the one fetch test uses a local path
+//! as its remote.
+//!
+//! The fixture history (oldest first, every PR branched from `c1`):
+//!
+//! ```text
+//! c0 - c1 - S1 - M2 - M3 - r1' - r2'      (main)
+//!       |\    /    /
+//!       | g1-g2   /         PR 2: merge commit, refs/pull/2/head = g2
+//!       |\       /
+//!       | h1 ---            PR 3: merge commit, no pull ref (M^2 fallback)
+//!       |\
+//!       | f1 - f2           PR 1: squash merge S1, refs/pull/1/head = f2
+//!        \
+//!         r1 - r2           PR 4: rebase merge (r1', r2'), refs/pull/4/head = r2
+//! ```
+
+use git2::{Oid, Repository, Signature, Time};
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+use super::pr_commit_list::{
+    compute_commit_list, run, CommitList, CommitListStatus, PrRow, RepoTarget, RunOptions,
+    PR_COMMIT_LIST_CAP,
+};
+use crate::core::db::Database;
+
+const SLUG: &str = "acme/widgets";
+
+/// A fixture repository and the commits the tests name.
+struct Fixture {
+    _dir: TempDir,
+    repo: Repository,
+    clock: i64,
+    c1: Oid,
+    f: [Oid; 2],
+    s1: Oid,
+    g: [Oid; 2],
+    m2: Oid,
+    h1: Oid,
+    m3: Oid,
+    r: [Oid; 2],
+    r2_rebased: Oid,
+}
+
+/// Commit `name` on `parents` at the next clock tick; touches no ref.
+fn commit(repo: &Repository, clock: &mut i64, parents: &[Oid], name: &str) -> Oid {
+    *clock += 60;
+    let sig = Signature::new("Ada", "ada@example.com", &Time::new(*clock, 0)).expect("sig");
+    let blob = repo.blob(name.as_bytes()).expect("blob");
+    let mut tb = repo.treebuilder(None).expect("treebuilder");
+    tb.insert(name, blob, 0o100_644).expect("insert");
+    let tree = repo
+        .find_tree(tb.write().expect("tree"))
+        .expect("find tree");
+    let parents: Vec<_> = parents
+        .iter()
+        .map(|p| repo.find_commit(*p).expect("parent"))
+        .collect();
+    let refs: Vec<&git2::Commit> = parents.iter().collect();
+    repo.commit(None, &sig, &sig, name, &tree, &refs)
+        .expect("commit")
+}
+
+fn set_ref(repo: &Repository, name: &str, oid: Oid) {
+    repo.reference(name, oid, true, "fixture").expect("ref");
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let repo = Repository::init(dir.path()).expect("init");
+        let mut t = 1_700_000_000;
+        let c0 = commit(&repo, &mut t, &[], "c0");
+        let c1 = commit(&repo, &mut t, &[c0], "c1");
+        let f1 = commit(&repo, &mut t, &[c1], "f1");
+        let f2 = commit(&repo, &mut t, &[f1], "f2");
+        let g1 = commit(&repo, &mut t, &[c1], "g1");
+        let g2 = commit(&repo, &mut t, &[g1], "g2");
+        let h1 = commit(&repo, &mut t, &[c1], "h1");
+        let r1 = commit(&repo, &mut t, &[c1], "r1");
+        let r2 = commit(&repo, &mut t, &[r1], "r2");
+        let s1 = commit(&repo, &mut t, &[c1], "S1");
+        let m2 = commit(&repo, &mut t, &[s1, g2], "M2");
+        let m3 = commit(&repo, &mut t, &[m2, h1], "M3");
+        let r1b = commit(&repo, &mut t, &[m3], "r1'");
+        let r2b = commit(&repo, &mut t, &[r1b], "r2'");
+        set_ref(&repo, "refs/heads/main", r2b);
+        set_ref(&repo, "refs/pull/1/head", f2);
+        set_ref(&repo, "refs/pull/2/head", g2);
+        set_ref(&repo, "refs/pull/4/head", r2);
+        Self {
+            _dir: dir,
+            repo,
+            clock: t,
+            c1,
+            f: [f1, f2],
+            s1,
+            g: [g1, g2],
+            m2,
+            h1,
+            m3,
+            r: [r1, r2],
+            r2_rebased: r2b,
+        }
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.repo.workdir().expect("workdir").to_path_buf()
+    }
+
+    fn compute(&self, pr: &PrRow, cap: usize) -> CommitList {
+        compute_commit_list(&self.repo, self.repo.is_shallow(), pr, cap).expect("compute")
+    }
+}
+
+fn merged(n: i64, merge: Oid) -> PrRow {
+    PrRow {
+        id: n,
+        pr_number: n,
+        merged: true,
+        commit_shas: format!("[\"{merge}\"]"),
+    }
+}
+
+fn listed(shas: &[Oid]) -> CommitList {
+    CommitList {
+        status: CommitListStatus::Complete,
+        shas: Some(shas.iter().map(Oid::to_string).collect()),
+        total: Some(shas.len() as i64),
+    }
+}
+
+fn bare(status: CommitListStatus) -> CommitList {
+    CommitList {
+        status,
+        shas: None,
+        total: None,
+    }
+}
+
+/// Why: a squash merge has one parent; `rev-list H --not M^1` still lists
+/// the author's commits. Test: this test.
+#[test]
+fn squash_merge_lists_the_pull_head_commits() {
+    let fx = Fixture::new();
+    assert_eq!(
+        fx.compute(&merged(1, fx.s1), PR_COMMIT_LIST_CAP),
+        listed(&[fx.f[1], fx.f[0]])
+    );
+}
+
+/// Why: a merge commit with its pull ref uses the ref as H. Test: this test.
+#[test]
+fn merge_commit_lists_the_pull_head_commits() {
+    let fx = Fixture::new();
+    assert_eq!(
+        fx.compute(&merged(2, fx.m2), PR_COMMIT_LIST_CAP),
+        listed(&[fx.g[1], fx.g[0]])
+    );
+}
+
+/// Why: a merge commit without `refs/pull/N/head` falls back to M^2.
+/// Test: this test.
+#[test]
+fn merge_commit_without_pull_ref_uses_the_second_parent() {
+    let fx = Fixture::new();
+    assert_eq!(
+        fx.compute(&merged(3, fx.m3), PR_COMMIT_LIST_CAP),
+        listed(&[fx.h1])
+    );
+}
+
+/// Why: a rebase merge's M is the last rebased commit with one parent; the
+/// original pull-head commits are listed. Test: this test.
+#[test]
+fn rebase_merge_lists_the_original_pull_head_commits() {
+    let fx = Fixture::new();
+    assert_eq!(
+        fx.compute(&merged(4, fx.r2_rebased), PR_COMMIT_LIST_CAP),
+        listed(&[fx.r[1], fx.r[0]])
+    );
+}
+
+/// Why: a list over the cap stores the first `cap` SHAs, status `capped`,
+/// and the real total. Test: this test, with cap 1 instead of 2000 commits.
+#[test]
+fn a_list_over_the_cap_is_capped_with_the_real_total() {
+    let fx = Fixture::new();
+    let got = fx.compute(&merged(1, fx.s1), 1);
+    assert_eq!(
+        got,
+        CommitList {
+            status: CommitListStatus::Capped,
+            shas: Some(vec![fx.f[1].to_string()]),
+            total: Some(2),
+        }
+    );
+    // Exactly at the cap is complete.
+    assert_eq!(
+        fx.compute(&merged(1, fx.s1), 2).status,
+        CommitListStatus::Complete
+    );
+}
+
+/// Why: a single-parent merge with no pull ref has no head. Test: this test.
+#[test]
+fn single_parent_merge_without_pull_ref_is_head_missing() {
+    let mut fx = Fixture::new();
+    let squash = commit(&fx.repo, &mut fx.clock, &[fx.c1], "S5");
+    assert_eq!(
+        fx.compute(&merged(5, squash), PR_COMMIT_LIST_CAP),
+        bare(CommitListStatus::HeadMissing)
+    );
+}
+
+/// Why: no stored merge SHA, or one the clone lacks, is `merge_sha_missing`.
+/// Test: this test.
+#[test]
+fn a_missing_or_unknown_merge_sha_is_merge_sha_missing() {
+    let fx = Fixture::new();
+    for commit_shas in [
+        "[]",
+        "not json",
+        "[\"1111111111111111111111111111111111111111\"]",
+    ] {
+        let pr = PrRow {
+            id: 1,
+            pr_number: 1,
+            merged: true,
+            commit_shas: commit_shas.to_string(),
+        };
+        assert_eq!(
+            fx.compute(&pr, PR_COMMIT_LIST_CAP),
+            bare(CommitListStatus::MergeShaMissing),
+            "{commit_shas}"
+        );
+    }
+}
+
+/// Why: an open or closed PR is `not_merged`, even with a pull ref.
+/// Test: this test.
+#[test]
+fn an_unmerged_pr_is_not_merged() {
+    let fx = Fixture::new();
+    let pr = PrRow {
+        merged: false,
+        ..merged(1, fx.s1)
+    };
+    assert_eq!(
+        fx.compute(&pr, PR_COMMIT_LIST_CAP),
+        bare(CommitListStatus::NotMerged)
+    );
+}
+
+/// Why: a shallow clone stores no list, never a truncated `complete` one;
+/// `not_merged` still wins over it. Test: this test.
+#[test]
+fn a_shallow_clone_is_repo_shallow() {
+    let fx = Fixture::new();
+    std::fs::write(fx.repo.path().join("shallow"), format!("{}\n", fx.c1)).expect("shallow");
+    let repo = Repository::open(fx.path()).expect("reopen");
+    assert!(repo.is_shallow(), "fixture is shallow");
+    let got = compute_commit_list(&repo, true, &merged(1, fx.s1), PR_COMMIT_LIST_CAP);
+    assert_eq!(got.expect("compute"), bare(CommitListStatus::RepoShallow));
+    let open = PrRow {
+        merged: false,
+        ..merged(1, fx.s1)
+    };
+    let got = compute_commit_list(&repo, true, &open, PR_COMMIT_LIST_CAP);
+    assert_eq!(got.expect("compute"), bare(CommitListStatus::NotMerged));
+}
+
+// ---- run(): database writes, idempotency, failures ------------------------
+
+fn insert_pr(conn: &Connection, slug: &str, n: i64, merge: Option<Oid>) -> i64 {
+    let (state, merged_at, shas) = match merge {
+        Some(m) => ("merged", Some("2024-01-02T00:00:00Z"), format!("[\"{m}\"]")),
+        None => ("open", None, "[]".to_string()),
+    };
+    conn.execute(
+        "INSERT INTO pull_requests \
+         (provider, repository, pr_number, title, author, state, created_at, merged_at, \
+          commit_shas) \
+         VALUES ('github', ?1, ?2, 't', 'ada', ?3, '2024-01-01T00:00:00Z', ?4, ?5)",
+        params![slug, n, state, merged_at, shas],
+    )
+    .expect("insert pr");
+    conn.last_insert_rowid()
+}
+
+type Cols = (String, Option<String>, Option<String>, Option<i64>);
+
+fn read(conn: &Connection, id: i64) -> Cols {
+    conn.query_row(
+        "SELECT commit_shas, pr_commit_shas, pr_commit_list_status, pr_commit_list_total \
+         FROM pull_requests WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .expect("read")
+}
+
+fn set_prior(conn: &Connection, id: i64) {
+    conn.execute(
+        "UPDATE pull_requests SET pr_commit_shas = '[\"prior\"]', \
+         pr_commit_list_status = 'complete', pr_commit_list_total = 1 WHERE id = ?1",
+        [id],
+    )
+    .expect("prior");
+}
+
+fn prior(commit_shas: &str) -> Cols {
+    (
+        commit_shas.to_string(),
+        Some("[\"prior\"]".to_string()),
+        Some("complete".to_string()),
+        Some(1),
+    )
+}
+
+fn target(name: &str, path: std::path::PathBuf, slug: &str) -> RepoTarget {
+    RepoTarget {
+        name: name.to_string(),
+        path,
+        slug: slug.to_string(),
+        fetch_timeout: None,
+    }
+}
+
+fn offline() -> RunOptions {
+    RunOptions {
+        fetch: false,
+        ..RunOptions::default()
+    }
+}
+
+/// Why: #329 criterion 4 — a re-run with unchanged refs changes 0 rows, and
+/// `commit_shas` is never written. Test: this test.
+#[test]
+fn a_rerun_with_unchanged_refs_changes_no_rows() {
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let squash = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    insert_pr(conn, SLUG, 3, Some(fx.m3));
+    insert_pr(conn, SLUG, 8, None);
+    let targets = [target("widgets", fx.path(), SLUG)];
+
+    let first = run(conn, &targets, &offline());
+    assert_eq!(first.rows_changed, 3);
+    assert_eq!(first.prs_examined, 3);
+    assert_eq!(first.by_status.get(&CommitListStatus::Complete), Some(&2));
+    assert_eq!(first.by_status.get(&CommitListStatus::NotMerged), Some(&1));
+    let shas = serde_json::to_string(&[fx.f[1].to_string(), fx.f[0].to_string()]).expect("json");
+    assert_eq!(
+        read(conn, squash),
+        (
+            format!("[\"{}\"]", fx.s1),
+            Some(shas),
+            Some("complete".to_string()),
+            Some(2)
+        )
+    );
+
+    let second = run(conn, &targets, &offline());
+    assert_eq!(second.rows_changed, 0, "unchanged refs change no rows");
+    assert_eq!(second.by_status, first.by_status);
+}
+
+/// Why: Fail-Open Check — a repository that cannot be opened is skipped with
+/// its rows' prior values kept, and the other repositories still run.
+/// Test: this test.
+#[test]
+fn a_failed_repo_keeps_prior_values_and_others_run() {
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let bad = insert_pr(conn, "acme/gone", 1, Some(fx.s1));
+    set_prior(conn, bad);
+    let good = insert_pr(conn, SLUG, 2, Some(fx.m2));
+    let missing = fx.path().join("no-such-clone");
+    let targets = [
+        target("gone", missing, "acme/gone"),
+        target("widgets", fx.path(), SLUG),
+    ];
+
+    let summary = run(conn, &targets, &offline());
+    assert_eq!(summary.failed_repos.len(), 1);
+    assert_eq!(summary.failed_repos[0].0, "gone");
+    assert_eq!(summary.repos_processed, 1);
+    assert_eq!(read(conn, bad), prior(&format!("[\"{}\"]", fx.s1)));
+    assert_eq!(read(conn, good).2.as_deref(), Some("complete"));
+    assert!(
+        summary.render().contains("1 repo(s) failed"),
+        "{}",
+        summary.render()
+    );
+}
+
+/// Why: Fail-Open Check — a failed pull-head fetch fails the repository, so
+/// stale refs never overwrite stored lists. Test: this test.
+#[test]
+fn a_failed_fetch_keeps_prior_values() {
+    let fx = Fixture::new();
+    fx.repo
+        .remote("origin", "/nonexistent/tga-329-remote")
+        .expect("remote");
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    set_prior(conn, id);
+
+    let summary = run(
+        conn,
+        &[target("widgets", fx.path(), SLUG)],
+        &RunOptions::default(),
+    );
+    assert_eq!(summary.failed_repos.len(), 1, "{summary:?}");
+    assert_eq!(summary.rows_changed, 0);
+    assert_eq!(read(conn, id), prior(&format!("[\"{}\"]", fx.s1)));
+}
+
+/// Why: Fail-Open Check — a PR whose write fails keeps its prior values and
+/// the other PRs of the repository are still written. Test: this test.
+#[test]
+fn a_failed_write_keeps_prior_values_and_others_run() {
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let ok = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    let blocked = insert_pr(conn, SLUG, 2, Some(fx.m2));
+    set_prior(conn, blocked);
+    conn.execute_batch(
+        "CREATE TRIGGER block_pr2 BEFORE UPDATE OF pr_commit_shas ON pull_requests \
+         WHEN NEW.pr_number = 2 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .expect("trigger");
+
+    let summary = run(conn, &[target("widgets", fx.path(), SLUG)], &offline());
+    assert_eq!(summary.failed_prs, 1);
+    assert!(summary.failed_repos.is_empty());
+    assert_eq!(read(conn, blocked), prior(&format!("[\"{}\"]", fx.m2)));
+    assert_eq!(read(conn, ok).2.as_deref(), Some("complete"));
+}
+
+/// Why: Fail-Open Check — a PR whose computation fails (a pull ref that does
+/// not peel to a commit) keeps its prior values. Test: this test.
+#[test]
+fn a_failed_computation_keeps_prior_values() {
+    let fx = Fixture::new();
+    let blob = fx.repo.blob(b"not a commit").expect("blob");
+    set_ref(&fx.repo, "refs/pull/2/head", blob);
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 2, Some(fx.m2));
+    set_prior(conn, id);
+
+    let summary = run(conn, &[target("widgets", fx.path(), SLUG)], &offline());
+    assert_eq!(summary.failed_prs, 1, "{summary:?}");
+    assert_eq!(read(conn, id), prior(&format!("[\"{}\"]", fx.m2)));
+}
+
+/// Why: #329 criterion 2 — pull heads land in `refs/pull/*/head`, never in
+/// `refs/remotes/origin/*`, and the fetched head is then used.
+/// Test: this test, with a local path as `origin`.
+#[test]
+fn fetch_writes_pull_heads_outside_remote_tracking_refs() {
+    let fx = Fixture::new();
+    let clone_dir = TempDir::new().expect("tempdir");
+    let clone = Repository::init(clone_dir.path()).expect("init clone");
+    clone
+        .remote("origin", fx.path().to_str().expect("utf-8 path"))
+        .expect("remote");
+    // The branch fetch `tga collect` does, so the merge commit is present.
+    crate::collect::git::fetch::fetch_remote(&clone, "origin", None).expect("branch fetch");
+    assert!(clone.find_commit(fx.s1).is_ok(), "merge commit fetched");
+    assert!(clone.find_reference("refs/pull/1/head").is_err());
+
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    let summary = run(
+        conn,
+        &[target("widgets", clone_dir.path().to_path_buf(), SLUG)],
+        &RunOptions::default(),
+    );
+    assert!(summary.failed_repos.is_empty(), "{summary:?}");
+
+    let head = clone.find_reference("refs/pull/1/head").expect("pull head");
+    assert_eq!(head.target(), Some(fx.f[1]));
+    let leaked: Vec<String> = clone
+        .references()
+        .expect("refs")
+        .flatten()
+        .filter_map(|r| r.name().map(str::to_string))
+        .filter(|n| n.starts_with("refs/remotes/") && n.contains("pull"))
+        .collect();
+    assert!(leaked.is_empty(), "pull heads leaked: {leaked:?}");
+    assert_eq!(read(conn, id).2.as_deref(), Some("complete"));
+}

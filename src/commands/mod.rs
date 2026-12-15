@@ -29,6 +29,8 @@ pub mod install_plan;
 pub mod jira;
 pub mod linear;
 pub mod override_cmd;
+// #329: per-PR commit lists from local git refs.
+pub mod pr_commits;
 pub mod pr_metrics;
 pub mod profile;
 pub mod report;
