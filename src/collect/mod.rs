@@ -64,6 +64,8 @@ pub mod phase_progress;
 #[cfg(test)]
 #[path = "phase_progress_tests.rs"]
 mod phase_progress_tests;
+// #337: per-repository PR persistence and the incremental listing watermark.
+pub mod pr_listing;
 mod pr_pipeline;
 pub mod pr_provider;
 // #6748: the detector-generation re-classification pass, run before the walk.

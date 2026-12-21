@@ -11,6 +11,7 @@
 use async_trait::async_trait;
 
 use crate::collect::errors::Result;
+use crate::collect::pr_listing::PrListing;
 use crate::core::db::Database;
 use crate::core::models::PullRequest;
 
@@ -44,6 +45,25 @@ pub trait PrProvider: Send + Sync {
     /// transport failures and [`crate::collect::CollectError::Json`] on
     /// payload parse failures.
     async fn fetch_pull_requests(&self) -> Result<Vec<PullRequest>>;
+
+    /// List pull requests, handing each repository's rows to `listing` as
+    /// soon as that repository's listing ends.
+    ///
+    /// Why (#337): a collect killed mid-listing lost every PR row of the run,
+    /// because nothing was stored until every repository had been listed.
+    /// What: the default lists through [`Self::fetch_pull_requests`] and
+    /// returns every row for the caller to store at the end — the old
+    /// behaviour. A provider that overrides it sends one
+    /// [`crate::collect::pr_listing::PrBatch`] per repository, may stop early
+    /// at the repository's watermark, and returns only rows it did not send.
+    /// Test: `crate::collect::pr_listing::pr_listing_tests::an_aborted_collect_keeps_every_repo_listed_before_the_abort`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fetch_pull_requests`].
+    async fn list_pull_requests(&self, _listing: PrListing) -> Result<Vec<PullRequest>> {
+        self.fetch_pull_requests().await
+    }
 
     /// Persist a batch of pull-request rows to the database.
     ///

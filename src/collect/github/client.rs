@@ -20,6 +20,7 @@ use crate::collect::github::repo_resolver::{
 use crate::collect::github::retry::retry_get;
 use crate::collect::github::types::{ApiPull, GitHubIssue, GitHubPrCommit, GitHubReview};
 use crate::collect::phase_progress::{PhaseOutcome, PhaseProgress};
+use crate::collect::pr_listing::{next_watermark, PrBatch, PrListing};
 use crate::collect::pr_provider::PrProvider;
 // #5734: the PR body is scanned once here and discarded; only the key is kept.
 use crate::collect::ticket::pr_body_ticket_key;
@@ -280,6 +281,25 @@ impl GitHubClient {
     /// None today: per-repository failures are recorded, not returned. The
     /// `Result` is the [`PrProvider`] contract.
     pub async fn fetch_pull_requests(&self) -> Result<Vec<PullRequest>> {
+        // #337: the streamed, incremental walk is the same loop with a listing.
+        self.list_pull_requests_into(None).await
+    }
+
+    /// [`Self::fetch_pull_requests`], streaming when `listing` is `Some` (#337).
+    ///
+    /// Why: a collect killed mid-listing must keep every repository already
+    /// listed, and a weekly with no new PRs must not re-read every page.
+    /// What: with `listing`, each repository walks from its stored watermark,
+    /// its rows go to the drain as one [`PrBatch`] as soon as its walk ends,
+    /// and the returned list is empty. The batch carries the next watermark
+    /// only when the walk ended cleanly (no error, no rate limit, no page
+    /// cap). Without `listing` it is the full, collected walk.
+    /// Test: `crate::collect::pr_listing::pr_listing_tests::an_aborted_collect_keeps_every_repo_listed_before_the_abort`,
+    /// `crate::collect::pr_listing::pr_listing_tests::an_incremental_walk_stops_at_the_watermark_page`.
+    pub(crate) async fn list_pull_requests_into(
+        &self,
+        listing: Option<&PrListing>,
+    ) -> Result<Vec<PullRequest>> {
         let mut out: Vec<PullRequest> = Vec::new();
         let mut faults = FetchFaults::default();
         // #246: each org lists on its own share of the run budget, so a rate
@@ -292,13 +312,37 @@ impl GitHubClient {
         for (owner, repo) in &self.repos {
             progress.begin(&format!("{owner}/{repo}"));
             let budget = orgs.budget_for(owner);
-            let (mut prs, stopped) = self.fetch_pull_requests_for_repo(owner, repo, budget).await;
+            // #337: a stored watermark makes this repository's walk incremental.
+            let slug = format!("{owner}/{repo}");
+            let since = listing.and_then(|l| l.watermark_for(&slug));
+            let (mut prs, stopped, capped) = self
+                .fetch_pull_requests_for_repo(owner, repo, budget, since)
+                .await;
             progress.item_done();
             stopped_any |= stopped.is_some();
             // #146: pages fetched before an error are kept and stored, exactly
             // as a full fetch would store them.
             let prs_kept = prs.len();
-            out.append(&mut prs);
+            match listing {
+                // #337: store this repository now; only a clean walk advances
+                // its watermark.
+                Some(l) => {
+                    let clean = stopped.is_none() && !capped;
+                    let watermark = if clean {
+                        next_watermark(&prs, since)
+                    } else {
+                        None
+                    };
+                    let batch = PrBatch {
+                        provider: "github".into(),
+                        repository: slug,
+                        prs,
+                        watermark,
+                    };
+                    l.send(batch).await;
+                }
+                None => out.append(&mut prs),
+            }
             let Some((page, e)) = stopped else { continue };
             warn!(
                 owner = %owner,
@@ -359,45 +403,6 @@ impl GitHubClient {
         Ok(out)
     }
 
-    /// Fetch all PRs for a single `(owner, repo)` pair, paginating until
-    /// exhausted. Internal helper for [`Self::fetch_pull_requests`].
-    ///
-    /// Why: #146 — this returned `Err` for an error on any page, which threw
-    /// away every pull request the earlier pages had already fetched.
-    /// What: returns the pull requests fetched so far, plus `Some((page,
-    /// error))` naming the page that failed, or `None` for a complete walk.
-    /// Test: `crate::collect::pr_pipeline::tests::a_page_2_404_keeps_page_1_and_is_a_counted_warning`.
-    async fn fetch_pull_requests_for_repo(
-        &self,
-        owner: &str,
-        repo: &str,
-        budget: &FetchBudget,
-    ) -> (Vec<PullRequest>, Option<(u32, CollectError)>) {
-        let mut out: Vec<PullRequest> = Vec::new();
-        let mut page = 1u32;
-        loop {
-            let n = match self
-                .fetch_pull_request_page(owner, repo, page, budget)
-                .await
-            {
-                Ok(mut prs) => {
-                    let n = prs.len();
-                    out.append(&mut prs);
-                    n
-                }
-                Err(e) => return (out, Some((page, e))),
-            };
-            if n == 0 || (n as u32) < PAGE_SIZE {
-                break;
-            }
-            page += 1;
-            if self.page_cap_reached("pulls", &format!("{owner}/{repo}"), page) {
-                break;
-            }
-        }
-        (out, None)
-    }
-
     /// Fetch and map one page of a repository's pull-request list.
     async fn fetch_pull_request_page(
         &self,
@@ -408,8 +413,10 @@ impl GitHubClient {
     ) -> Result<Vec<PullRequest>> {
         let base = self.api_base();
         let mut out: Vec<PullRequest> = Vec::new();
-        let url =
-            format!("{base}/repos/{owner}/{repo}/pulls?state=all&per_page={PAGE_SIZE}&page={page}");
+        let url = format!(
+            "{base}/repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc\
+             &per_page={PAGE_SIZE}&page={page}"
+        );
         debug!(url = %url, "GET");
         // #246: charged to the org's scoped budget, not the run's directly.
         let resp = retry_get(&self.client, &url, budget).await?;
@@ -847,6 +854,11 @@ impl PrProvider for GitHubClient {
         GitHubClient::fetch_pull_requests(self).await
     }
 
+    // #337: per-repository batches and the incremental walk.
+    async fn list_pull_requests(&self, listing: PrListing) -> Result<Vec<PullRequest>> {
+        self.list_pull_requests_into(Some(&listing)).await
+    }
+
     fn store_pull_requests(
         &self,
         db: &Database,
@@ -874,6 +886,10 @@ const PR_LIST_WORDING: FaultWording<'static> = FaultWording {
     fetch: "PR-list fetch",
     lost: "were not fully collected",
 };
+
+// #337: the per-repository walk, split out to keep this file under the cap.
+#[path = "client_pr_walk.rs"]
+mod pr_walk;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]

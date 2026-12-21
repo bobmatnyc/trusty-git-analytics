@@ -378,6 +378,11 @@ pub const CONSTRAINED: &[&str] = &[
     // seven-value status enum.
     "pull_requests.pr_commit_shas",
     "pull_requests.pr_commit_list_status",
+    // #337 (migration v48): provider name, `owner/repo` slug, timestamps.
+    "pr_list_watermarks.provider",
+    "pr_list_watermarks.repository",
+    "pr_list_watermarks.listed_through",
+    "pr_list_watermarks.listed_at",
     // #320 (migration v46): the reviewer pass's wall clock at a 403/404.
     "pr_reviewer_fetch_failures.failed_at",
     "repo_walk_state.repository",

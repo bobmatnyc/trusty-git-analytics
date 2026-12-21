@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 
 use crate::collect::bitbucket::types::{BbCommit, BbPaged, BbPullRequest};
 use crate::collect::errors::{CollectError, Result};
+use crate::collect::pr_listing::{PrBatch, PrListing};
 use crate::collect::pr_provider::PrProvider;
 use crate::core::config::BitbucketConfig;
 use crate::core::db::Database;
@@ -369,6 +370,25 @@ impl BitbucketClient {
     /// Returns [`CollectError::Http`] on transport or non-success HTTP
     /// responses, and [`CollectError::Json`] on payload parse failures.
     pub async fn fetch_pull_requests(&self) -> Result<Vec<PullRequest>> {
+        // #337: the streamed walk is the same loop with a listing.
+        self.list_pull_requests_into(None).await
+    }
+
+    /// [`Self::fetch_pull_requests`], streaming when `listing` is `Some` (#337).
+    ///
+    /// Why: a collect killed mid-listing must keep every repository already
+    /// listed. What: with `listing`, each repository's rows go to the drain as
+    /// one [`PrBatch`] when its walk ends, and the returned list is empty.
+    /// Bitbucket has no incremental stop yet, so no batch carries a watermark.
+    /// Test: `fetch_pull_requests_covers_every_configured_repo`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fetch_pull_requests`].
+    pub(crate) async fn list_pull_requests_into(
+        &self,
+        listing: Option<&PrListing>,
+    ) -> Result<Vec<PullRequest>> {
         let mut out: Vec<PullRequest> = Vec::new();
         let mut first_err: Option<CollectError> = None;
         let mut ok = 0usize;
@@ -376,7 +396,19 @@ impl BitbucketClient {
             match self.fetch_repo_pull_requests(workspace, repo_slug).await {
                 Ok(prs) => {
                     ok += 1;
-                    out.extend(prs);
+                    match listing {
+                        // #337: store this repository now.
+                        Some(l) => {
+                            let batch = PrBatch {
+                                provider: "bitbucket".into(),
+                                repository: format!("{workspace}/{repo_slug}"),
+                                prs,
+                                watermark: None,
+                            };
+                            l.send(batch).await;
+                        }
+                        None => out.extend(prs),
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -732,6 +764,11 @@ impl PrProvider for BitbucketClient {
 
     async fn fetch_pull_requests(&self) -> Result<Vec<PullRequest>> {
         BitbucketClient::fetch_pull_requests(self).await
+    }
+
+    // #337: per-repository batches.
+    async fn list_pull_requests(&self, listing: PrListing) -> Result<Vec<PullRequest>> {
+        self.list_pull_requests_into(Some(&listing)).await
     }
 
     fn store_pull_requests(

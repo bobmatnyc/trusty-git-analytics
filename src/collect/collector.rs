@@ -22,7 +22,6 @@ use crate::collect::weeks::{clamp_week_to_range, weeks_in_range};
 use crate::collect::work_item_pipeline;
 use crate::core::config::Config;
 use crate::core::db::{self, Database};
-use crate::core::models::PullRequest;
 use crate::core::progress::{ProgressBus, ProgressEvent, Stage};
 
 // #314: the run's result types live in `collection_stats`; re-exported so
@@ -44,6 +43,8 @@ pub struct CollectionPipeline {
     force: bool,
     no_fetch: bool,
     force_refresh_prs: bool,
+    /// #337: list every PR of every repository, ignoring stored watermarks.
+    full_pr_list: bool,
     /// When `true`, skip the tag and release-branch reachability scan
     /// (i.e. do not populate `fact_commit_reachability` with tag/branch data).
     skip_tag_reachability: bool,
@@ -95,6 +96,7 @@ impl CollectionPipeline {
             force: false,
             no_fetch: false,
             force_refresh_prs: false,
+            full_pr_list: false,
             skip_tag_reachability: false,
             head_only: false,
             branches: Vec::new(),
@@ -232,6 +234,14 @@ impl CollectionPipeline {
     /// re-upserted with the correct merge SHA. Default is `false`.
     pub fn with_force_refresh_prs(mut self, force_refresh_prs: bool) -> Self {
         self.force_refresh_prs = force_refresh_prs;
+        self
+    }
+
+    /// List every PR of every repository instead of stopping at each
+    /// repository's stored watermark (#337, `tga collect --full-pr-list`).
+    /// The full listing still writes fresh watermarks.
+    pub fn with_full_pr_list(mut self, full: bool) -> Self {
+        self.full_pr_list = full;
         self
     }
 
@@ -715,27 +725,17 @@ impl CollectionPipeline {
             return;
         }
 
-        let mut set: tokio::task::JoinSet<(String, Result<Vec<PullRequest>>)> =
-            tokio::task::JoinSet::new();
         // Keep providers alive in an Arc so the spawned task can return its
         // name and the orchestrator can still call `store_pull_requests`.
         let providers: Vec<std::sync::Arc<dyn PrProvider + Send + Sync>> =
             providers.into_iter().map(std::sync::Arc::from).collect();
 
-        for p in &providers {
-            let p = std::sync::Arc::clone(p);
-            let name = p.name().to_string();
-            set.spawn(async move {
-                let result = p.fetch_pull_requests().await;
-                (name, result)
-            });
-        }
-
-        // Drain results as they complete. Persistence runs on the main task
-        // (where `&mut Database` is safe to use) and uses the matching
-        // provider's `store_pull_requests`. The drain lives in
-        // `pr_pipeline` so every fault-severity decision sits in one place.
-        super::pr_pipeline::drain_and_store_pull_requests(set, &providers, db, stats).await;
+        // #337: each provider streams one batch per repository, listed from
+        // its stored watermark unless `--full-pr-list`. Persistence runs on
+        // this task (where `&mut Database` is safe to use); the drain lives
+        // in `pr_pipeline` so every fault-severity decision sits in one place.
+        let (set, batches) = super::pr_pipeline::spawn_listings(&providers, db, self.full_pr_list);
+        super::pr_pipeline::drain_streamed_pull_requests(set, batches, &providers, db, stats).await;
 
         // Phase 3 (issue #742): GitHub reviewer ingestion pass (serial, after
         // PRs are stored so FK lookups succeed).

@@ -31,6 +31,10 @@ mod v46_tests;
 #[cfg(test)]
 #[path = "v47_tests.rs"]
 mod v47_tests;
+// #337: migration v48 tests (`pr_list_watermarks`).
+#[cfg(test)]
+#[path = "v48_tests.rs"]
+mod v48_tests;
 
 use rusqlite::Connection;
 use tracing::{debug, info};
@@ -331,6 +335,13 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 47,
         name: "pr_commit_list",
         sql: include_str!("../sql/0047_pr_commit_list.sql"),
+    },
+    // #337: per-repository watermark for the incremental PR listing;
+    // additive, see the SQL file header.
+    Migration {
+        version: 48,
+        name: "pr_list_watermarks",
+        sql: include_str!("../sql/0048_pr_list_watermarks.sql"),
     },
 ];
 

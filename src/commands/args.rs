@@ -372,6 +372,15 @@ pub struct CollectArgs {
     // #245: the flag also drives the GitHub reviewer pass.
     #[arg(long, default_value_t = false)]
     pub force_refresh_prs: bool,
+    /// List every pull request of every GitHub repository, ignoring the
+    /// per-repository watermark the last complete listing stored.
+    ///
+    /// By default the listing is ordered by last update and stops at the first
+    /// page holding pull requests older than the repository's watermark. The
+    /// full listing still stores fresh watermarks. [default: false]
+    // #337: the full listing stays one flag away.
+    #[arg(long, default_value_t = false)]
+    pub full_pr_list: bool,
     /// Skip the post-collection tag and release-branch reachability scan.
     ///
     /// When set, `fact_commit_reachability` rows for `on_any_tag`,
