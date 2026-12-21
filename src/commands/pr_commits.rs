@@ -17,7 +17,7 @@ use tga::collect::github::repo_resolver::resolve_repo_slug;
 use tga::collect::pm_adapter::scope::repo_label;
 use tga::collect::pr_commit_list::{
     count_unresolved_merged, mark_no_clone, run as run_lists, RepoTarget, RunOptions, RunSummary,
-    PR_COMMIT_LIST_CAP,
+    DEFAULT_PR_FETCH_TIMEOUT, PR_COMMIT_LIST_CAP,
 };
 use tga::core::config::{expand_path, Config};
 use tga::core::db::Database;
@@ -34,12 +34,15 @@ refs/pull/N/head, else M^2 for a merge commit.\n\n\
 First fetches +refs/pull/*/head:refs/pull/*/head from origin (a git fetch, not a\n\
 GitHub API call). Pull heads never land in refs/remotes/origin/*, so `tga collect`\n\
 does not walk them. --no-fetch uses the refs already in the clone.\n\n\
-A failed repository or PR is logged and keeps its stored values. Exit 0 unless\n\
-the config or database cannot be used.",
+Each repository's fetch is bounded by --fetch-timeout (default 120 s). A fetch\n\
+that times out or fails is logged and the repository uses its local refs.\n\n\
+A failed repository or PR is logged and keeps its stored values; the command\n\
+then exits 1 after the summary.",
     after_help = "EXAMPLES:\n\
   tga pr-commits\n\
   tga pr-commits --repo acme/api --repo widgets\n\
-  tga pr-commits --no-fetch"
+  tga pr-commits --no-fetch\n\
+  tga pr-commits --fetch-timeout 300"
 )]
 pub struct PrCommitsArgs {
     /// Only these repositories: a config name (or path basename) or a GitHub
@@ -51,6 +54,13 @@ pub struct PrCommitsArgs {
     /// Skip the pull-head fetch; use the refs already in each clone.
     #[arg(long, default_value_t = false)]
     pub no_fetch: bool,
+
+    /// Wall-clock limit in seconds on each repository's pull-head fetch.
+    /// A fetch that runs longer is abandoned and the repository uses its
+    /// local refs. Default: 120.
+    // #335: `Option` so a derived `Default` still means the documented 120 s.
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub fetch_timeout: Option<u64>,
 }
 
 /// Run `tga pr-commits` and print the summary line.
@@ -60,7 +70,8 @@ pub struct PrCommitsArgs {
 /// when it is set and exactly one repository is configured, else
 /// `github_repo`, `origin`, or org + name as the PR fetcher does), keeps the
 /// `--repo` subset, and runs the pass with each repository's
-/// `fetch_timeout_secs`. A selected repository with no resolvable slug is
+/// `fetch_timeout_secs` as its socket timeout and `--fetch-timeout` (default
+/// 120 s) as its wall-clock fetch limit (#335). A selected repository with no resolvable slug is
 /// logged and counted as failed. Two configured repositories with the same
 /// slug run once. Without `--repo`,
 /// merged PRs with no configured GitHub clone get `no_clone`, then those
@@ -86,6 +97,10 @@ pub fn run(config: Config, db: &Database, args: PrCommitsArgs) -> anyhow::Result
     let opts = RunOptions {
         fetch: !args.no_fetch,
         cap: PR_COMMIT_LIST_CAP,
+        // #335: per-repository wall-clock bound on the pull-head fetch.
+        fetch_deadline: args
+            .fetch_timeout
+            .map_or(DEFAULT_PR_FETCH_TIMEOUT, Duration::from_secs),
         ..RunOptions::default()
     };
     let mut summary = run_lists(db.connection(), &targets, &opts);
@@ -167,7 +182,8 @@ fn resolve_targets(config: &Config) -> anyhow::Result<(Vec<RepoTarget>, Vec<Stri
                 name,
                 path: expand_path(&cfg.path),
                 slug,
-                // #329: the same per-repo bound `tga collect` applies.
+                // #329: the same per-repo socket bound `tga collect` applies;
+                // #335: clamped to the wall-clock --fetch-timeout.
                 fetch_timeout: cfg.fetch_timeout_secs.map(Duration::from_secs),
             }),
             None => unresolved.push(name),
@@ -263,6 +279,27 @@ mod tests {
             target("web", "acme/web"),
         ]);
         assert_eq!(names(&got), ["api", "web"]);
+    }
+
+    /// Why: #335 criterion 1 — `--fetch-timeout` overrides the 120 s default
+    /// and rejects 0, which would abort every fetch.
+    /// Test: this test.
+    #[test]
+    fn fetch_timeout_flag_overrides_the_default() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: PrCommitsArgs,
+        }
+        use clap::Parser;
+        let parse = |argv: &[&str]| Cli::try_parse_from(argv).map(|c| c.args.fetch_timeout);
+        assert_eq!(parse(&["tga"]).expect("default"), None);
+        assert_eq!(
+            parse(&["tga", "--fetch-timeout", "300"]).expect("flag"),
+            Some(300)
+        );
+        assert!(parse(&["tga", "--fetch-timeout", "0"]).is_err());
+        assert_eq!(DEFAULT_PR_FETCH_TIMEOUT, Duration::from_secs(120));
     }
 
     /// Why: #329 review — a failed repo or PR exits non-zero; a clean run is Ok.

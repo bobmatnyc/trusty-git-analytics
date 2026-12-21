@@ -25,9 +25,10 @@
 //! for a password or passphrase, because the binary is typically run
 //! in CI / background tasks where stdin is unavailable.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use git2::{Cred, CredentialType, FetchOptions, RemoteCallbacks, Repository};
 use tracing::{info, warn};
@@ -72,15 +73,51 @@ pub fn fetch_remote_with_outcome(repo: &Repository, remote_name: &str) -> Result
     fetch_once(repo, remote_name)
 }
 
-/// Fetch only `refspecs` from `remote_name`, bounded by `timeout`.
+/// What one [`fetch_refspecs`] call did (#335).
+///
+/// Why: `tga pr-commits` reports fetched, timed-out, failed and skipped
+/// repositories separately, and [`FetchOutcome`] has no timeout variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedFetch {
+    /// The refspecs were fetched.
+    Fetched,
+    /// No such remote; nothing was attempted.
+    Skipped {
+        /// Why the fetch was not attempted.
+        reason: String,
+    },
+    /// The fetch hit the wall-clock deadline or a socket timeout.
+    TimedOut {
+        /// libgit2's error text, or the deadline that was exceeded.
+        error: String,
+    },
+    /// The fetch failed for another reason (auth, transport, git).
+    Failed {
+        /// libgit2's error text.
+        error: String,
+    },
+}
+
+/// Fetch only `refspecs` from `remote_name` within the wall-clock `deadline`.
 ///
 /// Why: #329 fetches pull heads (`+refs/pull/*/head:refs/pull/*/head`) into
 /// their own namespace, never into `refs/remotes/origin/*`, so the commit
-/// extractor's ref walk never sees them.
-/// What: the [`fetch_remote_with_outcome`] fetch with explicit refspecs in
-/// place of the remote's configured ones, under the timeout lock (#286). A
-/// missing remote is `Skipped`; a git2 failure is `Failed`, not an error.
-/// Test: `pr_commit_list_tests::fetch_writes_pull_heads_outside_remote_tracking_refs`.
+/// extractor's ref walk never sees them. #335: libgit2's socket timeouts bound
+/// one silent read, not a transfer that keeps trickling; one repo's fetch ran
+/// 2-7 min before failing and the weekly step ran out of time.
+/// What: an in-process fetch on the calling thread, so it leaves no thread or
+/// process behind. The connect and socket I/O timeouts are set to
+/// `socket_timeout` clamped to `deadline` (under the #286 lock). Every libgit2
+/// callback (credentials, sideband progress, transfer and indexing progress,
+/// ref updates) aborts the fetch once `deadline` has passed. Between two
+/// callbacks the longest wait is one socket timeout, so the fetch returns
+/// within about `2 * deadline` plus DNS resolution, which libgit2 cannot
+/// interrupt. A missing remote is `Skipped`; a deadline abort, socket timeout,
+/// or any failure after `deadline` is `TimedOut`; other failures are `Failed`.
+/// Nothing is logged at warn level: the caller logs one warning naming the
+/// repository.
+/// Test: `tests::a_passed_deadline_aborts_the_fetch`,
+/// `pr_commit_list_tests::a_stalled_fetch_times_out_and_later_repos_run`.
 ///
 /// # Errors
 ///
@@ -90,24 +127,91 @@ pub fn fetch_refspecs(
     repo: &Repository,
     remote_name: &str,
     refspecs: &[&str],
-    timeout: Option<Duration>,
-) -> Result<FetchOutcome> {
-    let _timeout_guard = apply_fetch_timeout(timeout)?;
-    fetch_once_with(repo, remote_name, refspecs)
+    socket_timeout: Option<Duration>,
+    deadline: Duration,
+) -> Result<BoundedFetch> {
+    // #335: a socket wait longer than the deadline would outlast it.
+    let socket = socket_timeout.map_or(deadline, |t| t.min(deadline));
+    let _timeout_guard = apply_fetch_timeout(Some(socket))?;
+    let started = Instant::now();
+    Ok(
+        match raw_fetch(repo, remote_name, refspecs, Some(started + deadline)) {
+            RawFetch::NoRemote(reason) => BoundedFetch::Skipped { reason },
+            RawFetch::Done => BoundedFetch::Fetched,
+            RawFetch::Error { deadline_hit, .. } if deadline_hit => BoundedFetch::TimedOut {
+                error: format!(
+                    "fetch exceeded the {}s per-repository deadline",
+                    deadline.as_secs_f64()
+                ),
+            },
+            RawFetch::Error { error, .. } => {
+                let text = error.to_string();
+                let lower = text.to_ascii_lowercase();
+                if started.elapsed() >= deadline
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                {
+                    BoundedFetch::TimedOut { error: text }
+                } else {
+                    BoundedFetch::Failed { error: text }
+                }
+            }
+        },
+    )
 }
 
 /// One `remote.fetch` with no timeout handling; the caller holds the lock
 /// returned by [`apply_fetch_timeout`] for its duration (#286).
 fn fetch_once(repo: &Repository, remote_name: &str) -> Result<FetchOutcome> {
-    fetch_once_with(repo, remote_name, &[])
+    Ok(match raw_fetch(repo, remote_name, &[], None) {
+        RawFetch::NoRemote(reason) => FetchOutcome::Skipped { reason },
+        RawFetch::Done => FetchOutcome::Success {
+            remote: remote_name.to_string(),
+        },
+        RawFetch::Error { error, .. } => {
+            // git2 lumps auth, transport, and certificate problems together;
+            // treat anything in the auth/transport family as a soft failure
+            // but record the error string so the end-of-run summary is useful.
+            let kind = if is_auth_or_transport_error(&error) {
+                "auth/transport"
+            } else {
+                "git"
+            };
+            warn!(
+                remote = remote_name,
+                error = %error,
+                kind,
+                "fetch failed — continuing with local refs"
+            );
+            FetchOutcome::Failed {
+                remote: remote_name.to_string(),
+                error: error.to_string(),
+            }
+        }
+    })
 }
 
-/// [`fetch_once`] with explicit `refspecs`; empty means the configured ones.
-fn fetch_once_with(
+/// The unlogged result of [`raw_fetch`].
+enum RawFetch {
+    /// The named remote does not exist.
+    NoRemote(String),
+    /// The fetch succeeded.
+    Done,
+    /// The fetch failed; `deadline_hit` when a callback aborted it (#335).
+    Error {
+        error: git2::Error,
+        deadline_hit: bool,
+    },
+}
+
+/// One `remote.fetch` of `refspecs` (empty means the configured ones), aborted
+/// from any libgit2 callback once `deadline` has passed (#335).
+fn raw_fetch(
     repo: &Repository,
     remote_name: &str,
     refspecs: &[&str],
-) -> Result<FetchOutcome> {
+    deadline: Option<Instant>,
+) -> RawFetch {
     let mut remote = match repo.find_remote(remote_name) {
         Ok(r) => r,
         Err(e) => {
@@ -117,13 +221,22 @@ fn fetch_once_with(
                 error = %e,
                 "no matching remote; skipping fetch (local-only repo)"
             );
-            return Ok(FetchOutcome::Skipped {
-                reason: "no remote configured".to_string(),
-            });
+            return RawFetch::NoRemote("no remote configured".to_string());
         }
     };
 
     info!("Fetching from remote '{}'", remote_name);
+
+    // #335: `within` is true while the deadline has not passed; the first
+    // false sets `hit` so the caller can tell a deadline abort from an error.
+    let hit = Cell::new(false);
+    let within = || {
+        let ok = deadline.is_none_or(|d| Instant::now() < d);
+        if !ok {
+            hit.set(true);
+        }
+        ok
+    };
 
     // #6782: libgit2 calls this callback again after every credential the
     // remote rejects, so one that answers with the same source each time never
@@ -133,47 +246,36 @@ fn fetch_once_with(
     // two minutes re-offering an empty agent to github.com and then reported
     // `Auth (-16)`, never trying `~/.ssh/id_ed25519` at all. The cursor is what
     // advances the chain.
-    let cursor = std::cell::Cell::new(0usize);
+    let cursor = Cell::new(0usize);
     let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(move |_url, username_from_url, allowed_types| {
+    callbacks.credentials(|_url, username_from_url, allowed_types| {
+        if !within() {
+            return Err(git2::Error::from_str("fetch deadline exceeded"));
+        }
         let (next, cred) =
             non_interactive_credentials(cursor.get(), username_from_url, allowed_types)?;
         cursor.set(next);
         Ok(cred)
     });
+    // #335: returning false from any of these aborts the fetch.
+    callbacks.sideband_progress(|_| within());
+    callbacks.transfer_progress(|_| within());
+    callbacks.update_tips(|_, _, _| within());
 
     let mut fetch_options = FetchOptions::new();
     fetch_options.remote_callbacks(callbacks);
 
-    // Fetch with default refspecs (empty slice == use configured refspecs).
-    // #329: or with the caller's explicit refspecs.
-    match remote.fetch(refspecs, Some(&mut fetch_options), None) {
+    // #329: empty refspecs use the configured ones.
+    let result = remote.fetch(refspecs, Some(&mut fetch_options), None);
+    match result {
         Ok(()) => {
             info!(remote = remote_name, "fetch succeeded");
-            Ok(FetchOutcome::Success {
-                remote: remote_name.to_string(),
-            })
+            RawFetch::Done
         }
-        Err(e) => {
-            // git2 lumps auth, transport, and certificate problems together;
-            // treat anything in the auth/transport family as a soft failure
-            // but record the error string so the end-of-run summary is useful.
-            let kind = if is_auth_or_transport_error(&e) {
-                "auth/transport"
-            } else {
-                "git"
-            };
-            warn!(
-                remote = remote_name,
-                error = %e,
-                kind,
-                "fetch failed — continuing with local refs"
-            );
-            Ok(FetchOutcome::Failed {
-                remote: remote_name.to_string(),
-                error: e.to_string(),
-            })
-        }
+        Err(error) => RawFetch::Error {
+            error,
+            deadline_hit: hit.get(),
+        },
     }
 }
 
@@ -655,5 +757,45 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    /// Why (#335): socket timeouts never end a transfer that keeps receiving
+    /// data, so the wall-clock deadline is enforced from libgit2's callbacks.
+    /// What: fetches a pull head from a local path remote with a zero deadline.
+    /// The first callback must abort the fetch, report `TimedOut` naming the
+    /// deadline, and leave the pull ref unwritten. With a generous deadline the
+    /// same fetch succeeds, so the abort is the deadline's doing.
+    /// Test: this test itself.
+    #[test]
+    fn a_passed_deadline_aborts_the_fetch() {
+        let src_dir = tempfile::tempdir().expect("tempdir");
+        let src = git2::Repository::init(src_dir.path()).expect("init src");
+        let sig = git2::Signature::now("Ada", "ada@example.com").expect("sig");
+        let tree = src
+            .find_tree(src.treebuilder(None).expect("tb").write().expect("tree"))
+            .expect("find tree");
+        let head = src
+            .commit(None, &sig, &sig, "c0", &tree, &[])
+            .expect("commit");
+        src.reference("refs/pull/1/head", head, true, "fixture")
+            .expect("pull ref");
+
+        let clone_dir = tempfile::tempdir().expect("tempdir");
+        let clone = git2::Repository::init(clone_dir.path()).expect("init clone");
+        let url = src_dir.path().to_str().expect("utf-8 path");
+        clone.remote("origin", url).expect("remote");
+        let spec = ["+refs/pull/*/head:refs/pull/*/head"];
+
+        let got = fetch_refspecs(&clone, "origin", &spec, None, Duration::ZERO).expect("fetch");
+        match got {
+            BoundedFetch::TimedOut { error } => assert!(error.contains("deadline"), "{error}"),
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+        assert!(clone.find_reference("refs/pull/1/head").is_err());
+
+        let got =
+            fetch_refspecs(&clone, "origin", &spec, None, Duration::from_secs(60)).expect("fetch");
+        assert_eq!(got, BoundedFetch::Fetched);
+        assert!(clone.find_reference("refs/pull/1/head").is_ok());
     }
 }
