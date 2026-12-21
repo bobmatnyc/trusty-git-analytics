@@ -119,39 +119,50 @@ async fn a_dropped_phase_logs_its_end_as_cut_short() {
 
 /// Why: #334 criterion 1 — a line at least every 60 s even when no item
 /// finishes (one slow repository).
-/// What: a 20 ms heartbeat over a 150 ms wait with no item done logs at
-/// least two `trigger="heartbeat"` lines naming the repo in flight, and none
-/// after the phase ends.
+/// What: with a 20 ms heartbeat and no item done, polls (bounded at 10 s, so
+/// a loaded host only slows the test) until two `trigger="heartbeat"` lines
+/// name the repo in flight. After `finish`, ten more periods add no line.
+/// The current-thread runtime of `#[tokio::test]` means the heartbeat task
+/// cannot be mid-poll while `finish` aborts it, so the count is exact.
 /// Test: this test itself.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn the_heartbeat_logs_while_no_item_completes() {
-    let p = PhaseProgress::start_with_heartbeat("unit-beat", 2, 0, Duration::from_millis(20));
-    p.begin("acme/stuck");
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    p.finish(PhaseOutcome::Partial);
-    let at_end = std::cell::Cell::new(0);
-    logs_assert(|lines: &[&str]| {
-        at_end.set(count(lines, &["trigger=\"heartbeat\""]));
-        Ok(())
-    });
-    let at_end = at_end.get();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    logs_assert(|lines: &[&str]| {
-        let beats = count(
-            lines,
-            &[
-                "collect phase progress",
-                "trigger=\"heartbeat\"",
-                "repo=acme/stuck",
-                "done=0",
-            ],
-        );
-        let ended = count(lines, &["collect phase ended", "outcome=\"partial\""]);
-        if beats >= 2 && beats == at_end && ended == 1 {
+    const PERIOD: Duration = Duration::from_millis(20);
+    let beats = || {
+        let n = std::cell::Cell::new(0);
+        logs_assert(|lines: &[&str]| {
+            n.set(count(
+                lines,
+                &[
+                    "collect phase progress",
+                    "trigger=\"heartbeat\"",
+                    "repo=acme/stuck",
+                    "done=0",
+                ],
+            ));
             Ok(())
-        } else {
-            Err(format!("beats={beats} at_end={at_end} ended={ended}"))
-        }
-    });
+        });
+        n.get()
+    };
+    let p = PhaseProgress::start_with_heartbeat("unit-beat", 2, 0, PERIOD);
+    p.begin("acme/stuck");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while beats() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no two heartbeat lines within 10 s; got {}",
+            beats()
+        );
+        tokio::time::sleep(PERIOD).await;
+    }
+    p.finish(PhaseOutcome::Partial);
+    let at_end = beats();
+    tokio::time::sleep(PERIOD * 10).await;
+    assert_eq!(
+        beats(),
+        at_end,
+        "the heartbeat must stop when the phase ends"
+    );
+    assert!(logs_contain("outcome=\"partial\""));
 }

@@ -159,7 +159,7 @@ impl PhaseProgress {
     /// Count one finished item; every `every`-th logs a progress line.
     pub fn item_done(&self) {
         let done = self.shared.done.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.every > 0 && done % self.every == 0 {
+        if self.every > 0 && done.is_multiple_of(self.every) {
             self.shared.log_progress("every_n");
         }
     }
