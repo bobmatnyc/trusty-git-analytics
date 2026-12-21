@@ -124,11 +124,12 @@ impl Serialize for GithubConfig {
             fetch_pr_reviews,
             review_fetch_concurrency,
             review_fetch_max_prs,
+            progress_log_every,
             ticket_regex,
             fetch_on_reference,
             work_items_unavailable,
         } = self;
-        let mut s = serializer.serialize_struct("GithubConfig", 12)?;
+        let mut s = serializer.serialize_struct("GithubConfig", 13)?;
         s.serialize_field("token", &mask(token.as_ref()))?;
         s.serialize_field("org", org)?;
         s.serialize_field("orgs", orgs)?;
@@ -139,6 +140,8 @@ impl Serialize for GithubConfig {
         s.serialize_field("review_fetch_concurrency", review_fetch_concurrency)?;
         // #245: the reviewer-pass cap.
         s.serialize_field("review_fetch_max_prs", review_fetch_max_prs)?;
+        // #334: the progress-line cadence.
+        s.serialize_field("progress_log_every", progress_log_every)?;
         s.serialize_field("ticket_regex", ticket_regex)?;
         s.serialize_field("fetch_on_reference", fetch_on_reference)?;
         s.serialize_field("work_items_unavailable", work_items_unavailable)?;

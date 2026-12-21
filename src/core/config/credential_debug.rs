@@ -129,6 +129,7 @@ impl fmt::Debug for GithubConfig {
             fetch_pr_reviews,
             review_fetch_concurrency,
             review_fetch_max_prs,
+            progress_log_every,
             ticket_regex,
             fetch_on_reference,
             work_items_unavailable,
@@ -144,6 +145,8 @@ impl fmt::Debug for GithubConfig {
             .field("review_fetch_concurrency", review_fetch_concurrency)
             // #245: the reviewer-pass cap.
             .field("review_fetch_max_prs", review_fetch_max_prs)
+            // #334: the progress-line cadence.
+            .field("progress_log_every", progress_log_every)
             .field("ticket_regex", ticket_regex)
             .field("fetch_on_reference", fetch_on_reference)
             .field("work_items_unavailable", work_items_unavailable)
