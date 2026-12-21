@@ -15,7 +15,9 @@ use chrono::{DateTime, Utc};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::{load_watermarks, next_watermark, reached_watermark, store_batch, PrBatch};
+use super::{
+    load_watermarks, next_watermark, reached_watermark, store_batch, walk_watermark, PrBatch,
+};
 use crate::collect::collector::CollectionStats;
 use crate::collect::github::client::PAGE_SIZE;
 use crate::collect::github::GitHubClient;
@@ -319,4 +321,124 @@ fn the_watermark_stops_on_older_rows_and_never_moves_back() {
     );
     assert_eq!(next_watermark(&rows, Some(wm)), Some(wm));
     assert_eq!(next_watermark(&[], None), None);
+}
+
+/// Why: #337 fix round — the advance rule decides whether a short listing
+/// moves the watermark past PRs it never returned.
+/// What: with a stored watermark, a walk that was `stopped` (error or rate
+/// limit) or `capped` yields `None` (keep the old one); a clean walk yields
+/// the newest `updated_at`.
+/// Test: this test itself.
+#[test]
+fn a_stopped_or_capped_walk_never_advances_the_watermark() {
+    let since = Some(ts("2026-02-01T00:00:00Z"));
+    let rows = [pr(1, Some("2026-03-01T00:00:00Z"))];
+    assert_eq!(walk_watermark(&rows, since, true, false), None, "stopped");
+    assert_eq!(walk_watermark(&rows, since, false, true), None, "capped");
+    assert_eq!(walk_watermark(&rows, since, true, true), None);
+    assert_eq!(
+        walk_watermark(&rows, since, false, false),
+        Some(ts("2026-03-01T00:00:00Z")),
+        "clean"
+    );
+}
+
+const OLD_MARK: &str = "2026-02-01T00:00:00Z";
+
+/// Store `OLD_MARK` as `acme/widgets`'s watermark, as an earlier run would.
+fn seed_old_watermark(db: &Database) {
+    db.connection()
+        .execute(
+            "INSERT INTO pr_list_watermarks (provider, repository, listed_through, listed_at) \
+             VALUES ('github', 'acme/widgets', ?1, ?1)",
+            [OLD_MARK],
+        )
+        .expect("seed watermark");
+}
+
+/// Run the collector's PR step over `acme/widgets` with `gh`.
+async fn collect_with(gh: GitHubClient, db: &mut Database) -> CollectionStats {
+    collect_prs(Arc::new(gh), db, false).await
+}
+
+fn gh_at(server: &MockServer) -> GitHubClient {
+    let cfg = GithubConfig {
+        fetch_prs: true,
+        ..GithubConfig::default()
+    };
+    GitHubClient::new_for_prs(&cfg, vec![("acme".into(), "widgets".into())])
+        .expect("client builds")
+        .with_api_base(server.uri())
+}
+
+/// Why: #337 fix round — a rate limit on page 2 of an incremental walk left
+/// no test proving the OLD watermark survives; advancing it would skip every
+/// PR past page 1 on the next run.
+/// What: stored watermark 02-01; page 1 is a full page updated 03-01 (newer,
+/// so the walk continues); page 2 answers 403 with `Retry-After` over a 1 s
+/// run budget (Throttled). Page 1's rows are stored and the watermark is
+/// still 02-01.
+/// Test: this test itself; fails when Throttled counts as a clean walk.
+#[tokio::test]
+async fn a_rate_limited_incremental_walk_keeps_the_old_watermark() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pulls(
+            1,
+            PAGE_SIZE as usize,
+            "2026-03-01T00:00:00Z",
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(403).insert_header("retry-after", "30"))
+        .mount(&server)
+        .await;
+    let mut db = Database::open_in_memory().expect("open db");
+    seed_old_watermark(&db);
+    let budget =
+        crate::collect::github::budget::RunBudget::with_sleep_budget(Duration::from_secs(1));
+
+    collect_with(gh_at(&server).with_run_budget(&budget), &mut db).await;
+
+    assert_eq!(
+        pr_count(&db, "acme/widgets"),
+        PAGE_SIZE as i64,
+        "page 1 kept"
+    );
+    let marks = load_watermarks(&db, "github").expect("load");
+    assert_eq!(marks["acme/widgets"], ts(OLD_MARK), "watermark unchanged");
+}
+
+/// Why: #337 fix round — no test stopped a walk at the page cap, so dropping
+/// the cap from the advance rule went unnoticed.
+/// What: stored watermark 02-01; every page is a full page updated 03-01, and
+/// the client's pulls cap is 2. The walk reads two pages, stores the rows and
+/// leaves the watermark at 02-01.
+/// Test: this test itself; fails when a capped walk counts as clean.
+#[tokio::test]
+async fn a_capped_incremental_walk_keeps_the_old_watermark() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pulls(
+            1,
+            PAGE_SIZE as usize,
+            "2026-03-01T00:00:00Z",
+        )))
+        .mount(&server)
+        .await;
+    let mut db = Database::open_in_memory().expect("open db");
+    seed_old_watermark(&db);
+
+    collect_with(gh_at(&server).with_pulls_page_cap(2), &mut db).await;
+
+    assert_eq!(pages_fetched(&server).await, 2, "the cap ends the walk");
+    assert_eq!(pr_count(&db, "acme/widgets"), PAGE_SIZE as i64);
+    let marks = load_watermarks(&db, "github").expect("load");
+    assert_eq!(marks["acme/widgets"], ts(OLD_MARK), "watermark unchanged");
 }

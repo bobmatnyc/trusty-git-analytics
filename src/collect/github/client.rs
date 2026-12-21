@@ -20,7 +20,7 @@ use crate::collect::github::repo_resolver::{
 use crate::collect::github::retry::retry_get;
 use crate::collect::github::types::{ApiPull, GitHubIssue, GitHubPrCommit, GitHubReview};
 use crate::collect::phase_progress::{PhaseOutcome, PhaseProgress};
-use crate::collect::pr_listing::{next_watermark, PrBatch, PrListing};
+use crate::collect::pr_listing::{walk_watermark, PrBatch, PrListing};
 use crate::collect::pr_provider::PrProvider;
 // #5734: the PR body is scanned once here and discarded; only the key is kept.
 use crate::collect::ticket::pr_body_ticket_key;
@@ -78,6 +78,8 @@ pub struct GitHubClient {
     /// #334: items between two progress lines (`github.progress_log_every`);
     /// `0` leaves only the heartbeat.
     progress_every: u32,
+    /// #337: the pulls page cap; [`PULLS_MAX_PAGES`] outside tests.
+    pulls_page_cap: u32,
 }
 
 /// Compute the JSON-encoded `commit_shas` value for a PR row.
@@ -139,6 +141,7 @@ impl GitHubClient {
             budget: RunBudget::new(),
             pr_list_faults: std::sync::Mutex::new(Vec::new()),
             progress_every: 0,
+            pulls_page_cap: PULLS_MAX_PAGES,
         })
     }
 
@@ -245,6 +248,14 @@ impl GitHubClient {
         self
     }
 
+    /// #337 test seam: stop the pulls walk at `cap` pages instead of
+    /// [`PULLS_MAX_PAGES`], so a capped walk needs a handful of pages.
+    #[cfg(test)]
+    pub(crate) fn with_pulls_page_cap(mut self, cap: u32) -> Self {
+        self.pulls_page_cap = cap;
+        self
+    }
+
     /// The REST root this client builds its URLs against.
     pub(crate) fn api_base(&self) -> &str {
         &self.api_base
@@ -327,12 +338,7 @@ impl GitHubClient {
                 // #337: store this repository now; only a clean walk advances
                 // its watermark.
                 Some(l) => {
-                    let clean = stopped.is_none() && !capped;
-                    let watermark = if clean {
-                        next_watermark(&prs, since)
-                    } else {
-                        None
-                    };
+                    let watermark = walk_watermark(&prs, since, stopped.is_some(), capped);
                     let batch = PrBatch {
                         provider: "github".into(),
                         repository: slug,
@@ -665,7 +671,7 @@ impl GitHubClient {
     /// `client_tests::a_pulls_listing_pages_past_the_shared_cap_and_collects_fully`.
     fn page_cap_reached(&self, endpoint: &str, scope: &str, page: u32) -> bool {
         let cap = if endpoint == "pulls" {
-            PULLS_MAX_PAGES
+            self.pulls_page_cap
         } else {
             MAX_PAGES
         };

@@ -132,6 +132,12 @@ Implemented in #337 (`src/collect/pr_listing.rs`). GitHub's `/pulls` endpoint ha
   limit or the page cap stores its rows and leaves the old watermark.
 - `tga collect --full-pr-list` ignores every watermark for one run and stores fresh
   ones from the full listing.
+  - The listing pages by page number. When a row on an already-read page leaves the list
+    during the walk (for example a deleted pull request), every later row shifts one
+    place up and one row falls between two pages. If that row is not updated again, it
+    stays outside every later incremental listing. Only a full listing recovers it.
+  - A column backfill, or a refresh of fields whose change does not bump `updated_at`,
+    also needs a full listing.
 
 Bitbucket repositories are stored per repository the same way, with no watermark: their
 listing is always full.

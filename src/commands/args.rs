@@ -377,7 +377,9 @@ pub struct CollectArgs {
     ///
     /// By default the listing is ordered by last update and stops at the first
     /// page holding pull requests older than the repository's watermark. The
-    /// full listing still stores fresh watermarks. [default: false]
+    /// full listing still stores fresh watermarks. A column backfill, or a
+    /// refresh of fields whose change does not bump a PR's `updated_at`,
+    /// needs a full listing. [default: false]
     // #337: the full listing stays one flag away.
     #[arg(long, default_value_t = false)]
     pub full_pr_list: bool,

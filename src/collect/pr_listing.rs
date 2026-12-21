@@ -197,6 +197,27 @@ pub(crate) fn reached_watermark(page: &[PullRequest], watermark: DateTime<Utc>) 
         .any(|p| p.updated_at.is_some_and(|u| u < watermark))
 }
 
+/// The watermark a repository's walk stores: [`next_watermark`] for a clean
+/// walk, `None` (keep the stored one) when an error or rate limit `stopped`
+/// it or the page cap `capped` it.
+///
+/// Why: #337 — a short listing that advanced the watermark would make the
+/// next incremental run skip every PR the cut-off pages never returned.
+/// Test: `pr_listing_tests::a_stopped_or_capped_walk_never_advances_the_watermark`,
+/// `pr_listing_tests::a_rate_limited_incremental_walk_keeps_the_old_watermark`,
+/// `pr_listing_tests::a_capped_incremental_walk_keeps_the_old_watermark`.
+pub(crate) fn walk_watermark(
+    prs: &[PullRequest],
+    since: Option<DateTime<Utc>>,
+    stopped: bool,
+    capped: bool,
+) -> Option<DateTime<Utc>> {
+    if stopped || capped {
+        return None;
+    }
+    next_watermark(prs, since)
+}
+
 /// The watermark a clean listing of `prs` leaves: the newest `updated_at` it
 /// saw, never earlier than `previous`. `None` when neither exists.
 ///
