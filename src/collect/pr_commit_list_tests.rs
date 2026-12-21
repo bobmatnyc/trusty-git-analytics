@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use super::pr_commit_list::{
     compute_commit_list, run, CommitList, CommitListStatus, FetchCounts, PrRow, RepoTarget,
-    RunOptions, PR_COMMIT_LIST_CAP,
+    RunOptions, RunSummary, PR_COMMIT_LIST_CAP,
 };
 use crate::core::db::Database;
 
@@ -652,4 +652,77 @@ fn no_clone_leaves_no_merged_pr_unresolved() {
     mark_no_clone(conn, &covered, &mut again).expect("mark again");
     assert_eq!(again.rows_changed, 0, "a re-run changes no rows");
     assert!(again.render().contains("no_clone"), "{}", again.render());
+}
+
+/// A loopback `http://` URL whose listener accepts every connection and never
+/// replies. The listener thread ends with the test process.
+fn stalled_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    format!("http://127.0.0.1:{port}/acme/stalled.git")
+}
+
+/// Store a list offline, delete `refs/pull/1/head`, point `origin` at
+/// `remote`, and run with `opts`. Returns the stored row before and after the
+/// second run, and that run's summary.
+fn rerun_with_missing_pull_ref(remote: &str, opts: &RunOptions) -> (Cols, Cols, RunSummary) {
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    let targets = [target("widgets", fx.path(), SLUG)];
+    run(conn, &targets, &offline());
+    let before = read(conn, id);
+    fx.repo
+        .find_reference("refs/pull/1/head")
+        .expect("ref")
+        .delete()
+        .expect("delete ref");
+    fx.repo.remote("origin", remote).expect("remote");
+    let summary = run(conn, &targets, opts);
+    (before, read(conn, id), summary)
+}
+
+/// Why: #335 review — a failed fetch falls back to local refs, so a pull ref
+/// missing locally must not turn a stored `complete` list into
+/// `head_missing`: only a successful fetch may downgrade it.
+/// Test: this test (fails when the `Failed` arm sets `fetched = true`).
+#[test]
+fn a_failed_fetch_keeps_a_stored_list() {
+    let (before, after, summary) =
+        rerun_with_missing_pull_ref("/nonexistent/tga-335-remote", &RunOptions::default());
+    assert_eq!(before.2.as_deref(), Some("complete"));
+    assert_eq!(after, before, "the stored list survives a failed fetch");
+    assert_eq!(summary.lists_kept, 1, "{summary:?}");
+    assert_eq!(summary.fetch.failed, 1, "{summary:?}");
+}
+
+/// Why: #335 review — the same guard for a fetch that hits the deadline.
+/// What: `origin` is a loopback listener that never replies; the deadline is
+/// 1 s and a 30 s watchdog catches a hang.
+/// Test: this test (fails when the `TimedOut` arm sets `fetched = true`).
+#[test]
+fn a_timed_out_fetch_keeps_a_stored_list() {
+    let url = stalled_url();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let opts = RunOptions {
+            fetch_deadline: Duration::from_secs(1),
+            ..RunOptions::default()
+        };
+        let _ = tx.send(rerun_with_missing_pull_ref(&url, &opts));
+    });
+    let (before, after, summary) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("run hung past 30 s: the fetch deadline did not fire");
+    assert_eq!(before.2.as_deref(), Some("complete"));
+    assert_eq!(after, before, "the stored list survives a timed-out fetch");
+    assert_eq!(summary.lists_kept, 1, "{summary:?}");
+    assert_eq!(summary.fetch.timed_out, 1, "{summary:?}");
 }

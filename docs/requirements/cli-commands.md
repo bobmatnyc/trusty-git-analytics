@@ -273,7 +273,8 @@ non-zero value is also logged as a warning.
 
 Each repository's fetch is bounded by `--fetch-timeout` (#335). The repository's
 `fetch_timeout_secs` (default: the same limit) sets the connect and socket-read
-timeout, clamped to `--fetch-timeout`. Every libgit2 progress, credential and
+timeout, clamped to `--fetch-timeout`: a larger `fetch_timeout_secs` cannot
+raise the `--fetch-timeout` deadline. Every libgit2 progress, credential and
 ref-update callback aborts the fetch once the limit has passed, so a fetch ends
 within about twice the limit even when data keeps trickling in. A fetch that
 times out or fails logs one warning naming the repository; the repository then
