@@ -210,7 +210,10 @@ fn eof_errors_are_retryable() {
         ("EARLY EOF; class=Ssh (23)", true),
         ("unexpected EOF; class=Repository (6)", false),
         ("authentication required; class=Http (34)", false),
-        ("unexpected EOF: authentication failed; class=Http (34)", false),
+        (
+            "unexpected EOF: authentication failed; class=Http (34)",
+            false,
+        ),
         ("repository not found; class=Http (34)", false),
     ] {
         assert_eq!(is_retryable_fetch_error(error), want, "{error}");
