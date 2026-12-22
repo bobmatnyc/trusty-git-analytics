@@ -137,12 +137,14 @@ impl RetryBudget {
 /// every attempt, so retrying them only delays the refusal.
 /// What: reads git2's `Display` form (`<message>; class=<Class> (<n>); …`).
 /// Retryable when the class is `Net`, `Http`, `Ssh` or `Os`, the message names
-/// a connect timeout, a time-out, a refused or reset connection, or a failed
-/// connect, and the message names none of the permanent markers. `Os` is in
+/// a connect timeout, a time-out, a refused or reset connection, a failed
+/// connect, or an unexpected/early EOF (#341), and the message names none of
+/// the permanent markers. `Os` is in
 /// the list because libgit2's socket stream reports a TCP connect failure as
 /// `failed to connect to <host>: <strerror>; class=Os (2)` — every failure in
 /// the #262 incident log has that shape.
-/// Test: `tests::classifier_table`, `tests::real_connection_refused_is_retried_to_exhaustion`.
+/// Test: `tests::classifier_table`, `tests::eof_errors_are_retryable`,
+/// `tests::real_connection_refused_is_retried_to_exhaustion`.
 pub fn is_retryable_fetch_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     let class_ok = ["class=net ", "class=http ", "class=ssh ", "class=os "]
@@ -164,12 +166,15 @@ pub fn is_retryable_fetch_error(error: &str) -> bool {
     if PERMANENT.iter().any(|p| lower.contains(p)) {
         return false;
     }
-    const TRANSIENT: [&str; 5] = [
+    const TRANSIENT: [&str; 7] = [
         "connect timeout",
         "timed out",
         "connection refused",
         "connection reset",
         "failed to connect",
+        // #341: a large pack can drop mid-transfer (`unexpected EOF; class=Http (34)`).
+        "unexpected eof",
+        "early eof",
     ];
     TRANSIENT.iter().any(|t| lower.contains(t))
 }
