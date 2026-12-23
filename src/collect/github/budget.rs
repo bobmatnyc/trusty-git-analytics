@@ -34,7 +34,7 @@ pub(crate) const MAX_PAGES: u32 = 100;
 ///
 /// Why (#200): the PR listing is the only walk that scales with a repository's
 /// ENTIRE pull-request history, and real repositories exceed [`MAX_PAGES`]
-/// (10,000 PRs) — duetto held 10,000 and rust-lang/rust holds ~99,000. The
+/// (10,000 PRs) — one monolith held 10,000 and rust-lang/rust holds ~99,000. The
 /// shared cap silently truncated them. The `/pulls` endpoint ends a walk with a
 /// short page, so a large-but-finite cap keeps the #6084 guarantee (a walk
 /// stays finite even when GitHub keeps answering with full pages) while letting

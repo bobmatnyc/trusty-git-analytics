@@ -525,7 +525,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         for (repos, want) in [
-            ("[pacerevenue]", vec!["PLA-1".to_string()]),
+            ("[globex]", vec!["PLA-1".to_string()]),
             ("[]", vec!["DUE-2".to_string(), "PLA-1".to_string()]),
         ] {
             let server = MockServer::start().await;
@@ -537,15 +537,15 @@ mod tests {
                 .mount(&server)
                 .await;
             let config: Config = serde_yaml::from_str(&format!(
-                "repositories:\n  - path: /src/pla-app\n    org: pacerevenue\n  \
-                 - path: /src/duetto\n    org: duettoresearch\n\
+                "repositories:\n  - path: /src/pla-app\n    org: globex\n  \
+                 - path: /src/monolith\n    org: acme-org\n\
                  linear:\n  api_key: test-key\n  fetch_on_reference: true\n  repos: {repos}\n"
             ))
             .expect("yaml parses");
             let mut db = Database::open_in_memory().expect("db");
             for (sha, message, repo) in [
                 ("s1", "PLA-1 fix", "pla-app"),
-                ("s2", "DUE-2 fix", "duetto"),
+                ("s2", "DUE-2 fix", "monolith"),
             ] {
                 db.connection()
                     .execute(

@@ -67,10 +67,7 @@ fn config(rules: &std::path::Path, map: &[(&str, &str)]) -> Config {
 }
 
 fn owner_map() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (MAPPED, "internal_tooling"),
-        ("duetto-playwright-e2e", "qa"),
-    ]
+    vec![(MAPPED, "internal_tooling"), ("acme-playwright-e2e", "qa")]
 }
 
 fn insert(db: &Database, sha: &str, repo: &str, message: &str, is_merge: bool) {
@@ -202,7 +199,7 @@ async fn repo_map_outranks_a_security_or_bug_fix_rule() {
     let pipeline = ClassificationPipeline::new(config(rules.path(), &owner_map()));
     let mut db = Database::open_in_memory().expect("db");
     let msg = "fix: close the security hole in token refresh";
-    insert(&db, "sha-mapped", "duetto-playwright-e2e", msg, false);
+    insert(&db, "sha-mapped", "acme-playwright-e2e", msg, false);
     insert(&db, "sha-unmapped", UNMAPPED, msg, false);
 
     run(&pipeline, &mut db).await.expect("run");
@@ -245,7 +242,7 @@ async fn a_merge_in_a_mapped_repo_keeps_its_existing_handling() {
 #[tokio::test]
 async fn an_unknown_mapped_category_is_rejected_before_any_write() {
     let rules = rules_file();
-    let map = [("duetto-playwright-e2e", "quality_assurance")];
+    let map = [("acme-playwright-e2e", "quality_assurance")];
     let pipeline = ClassificationPipeline::new(config(rules.path(), &map));
     let mut db = Database::open_in_memory().expect("db");
     insert(&db, "sha-a", UNMAPPED, "zzz qqq vvv", false);
@@ -253,7 +250,7 @@ async fn an_unknown_mapped_category_is_rejected_before_any_write() {
     let err = run(&pipeline, &mut db).await.expect_err("must refuse");
     let msg = err.to_string();
     assert!(msg.contains("repo_categories"), "{msg}");
-    assert!(msg.contains("duetto-playwright-e2e"), "{msg}");
+    assert!(msg.contains("acme-playwright-e2e"), "{msg}");
     assert!(msg.contains("quality_assurance"), "{msg}");
     let written: i64 = db
         .connection()

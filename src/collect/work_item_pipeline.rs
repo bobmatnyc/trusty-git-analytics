@@ -1020,13 +1020,13 @@ pm:
     #[test]
     fn a_bound_repo_is_hidden_from_jira_only() {
         let config: Config = serde_yaml::from_str(
-            "repositories:\n  - path: /src/pla-app\n    org: pacerevenue\n\
-             linear:\n  repos: [pacerevenue]\n",
+            "repositories:\n  - path: /src/pla-app\n    org: globex\n\
+             linear:\n  repos: [globex]\n",
         )
         .expect("yaml parses");
         let commits = vec![
             ("s1".into(), "PLA-12 fix".into(), "pla-app".into()),
-            ("s2".into(), "PLA-12 fix".into(), "duetto".into()),
+            ("s2".into(), "PLA-12 fix".into(), "monolith".into()),
         ];
         let shas = |source| -> Vec<String> {
             scope_commits(&config, &commits, source)

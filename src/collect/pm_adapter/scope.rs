@@ -78,14 +78,14 @@ mod tests {
             r#"
 repositories:
   - path: /src/pla-app
-    org: pacerevenue
+    org: globex
   - path: /src/rates
-    github_repo: pacerevenue/rates
-  - path: /src/duetto
-    name: duetto
-    org: duettoresearch
+    github_repo: globex/rates
+  - path: /src/monolith
+    name: monolith
+    org: acme-org
 linear:
-  repos: [pacerevenue, solo-repo]
+  repos: [globex, solo-repo]
 "#,
         )
         .expect("yaml parses")
@@ -97,7 +97,7 @@ linear:
         assert_eq!(bound_source(&cfg, "pla-app"), Some(PmSource::Linear));
         assert_eq!(bound_source(&cfg, "rates"), Some(PmSource::Linear));
         assert_eq!(bound_source(&cfg, "solo-repo"), Some(PmSource::Linear));
-        assert_eq!(bound_source(&cfg, "duetto"), None);
+        assert_eq!(bound_source(&cfg, "monolith"), None);
         assert_eq!(bound_source(&Config::default(), "pla-app"), None);
     }
 
@@ -118,7 +118,7 @@ linear:
             PmSource::GitHub,
             PmSource::AzureDevOps,
         ] {
-            assert!(in_scope(&cfg, "duetto", source));
+            assert!(in_scope(&cfg, "monolith", source));
         }
     }
 }

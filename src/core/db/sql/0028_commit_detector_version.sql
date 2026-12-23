@@ -3,7 +3,7 @@
 -- `tga collect` classifies a commit once, at walk time, and persists the
 -- verdict. Nothing re-reads a stored row when the marker set changes, so every
 -- commit ingested before a detector fix keeps the old verdict forever — the
--- failure reported in duettoresearch/cto-reports#140, where ~700 commits
+-- failure reported in a downstream warehouse report, where ~700 commits
 -- carrying a literal AI trailer are stored with is_ai_assisted = 0.
 --
 -- This column records which detector generation produced the stored verdict

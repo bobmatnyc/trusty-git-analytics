@@ -288,7 +288,7 @@ fn detect_noise_patterns(
             continue;
         };
 
-        // 3a. `.local` hostnames (e.g. `bob@ENCDXPAHDLT0616.local`).
+        // 3a. `.local` hostnames (e.g. `bob@LAPTOP-0042.local`).
         if domain.ends_with(".local") {
             if let Some(canon_dom) = canonical_domain {
                 let target = format!("{local}@{canon_dom}");
@@ -475,7 +475,7 @@ mod tests {
     fn same_name_different_email_detected() {
         let db = Database::open_in_memory().expect("open");
         insert_author(&db, "Bob Matsuoka", "bob@matsuoka.com");
-        insert_author(&db, "Bob Matsuoka", "robert.matsuoka@duettoresearch.com");
+        insert_author(&db, "Bob Matsuoka", "bob.matsuoka@example.com");
         let out = detect_same_name_pairs(db.connection()).expect("detect");
         assert_eq!(out.len(), 1, "exactly one pair expected, got {out:?}");
         assert!(out[0].confidence >= 0.9);

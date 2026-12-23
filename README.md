@@ -1474,7 +1474,7 @@ Single `tga` crate (consolidated from the original 5-crate workspace):
 
 ## Performance
 
-Benchmarked against the Duetto production corpus (72,608 commits, 20 JIRA projects) on
+Benchmarked against a production corpus (72,608 commits, 20 JIRA projects) on
 Apple M4 Max (128 GB RAM) with tga 1.3.0:
 
 | Metric | Value |

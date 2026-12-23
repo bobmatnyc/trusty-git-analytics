@@ -196,7 +196,7 @@ fn multiple_emails_same_person() {
 
 /// Verify resolution end-to-end through `Config::load` + external
 /// `aliases_file`, mirroring the shape of the deployed
-/// `configs/duetto-contractors.yaml` setup. This guards against
+/// `configs/acme-contractors.yaml` setup. This guards against
 /// regressions in YAML schema, path resolution, or resolver wiring.
 ///
 /// The fixture is materialized into a `tempfile::TempDir` so the test is
@@ -207,7 +207,7 @@ fn multiple_emails_same_person() {
 /// remainder is coarser than a nanosecond, so the name is not actually
 /// unique. `TempDir` also cleans up on panic, which the manual path did not.
 #[test]
-fn duetto_contractors_config_resolves() {
+fn acme_contractors_config_resolves() {
     let tmpdir = tempfile::TempDir::new().expect("create tmp");
     let tmp = tmpdir.path();
 
@@ -238,11 +238,10 @@ developers:
         "version: \"1.0\"\naliases_file: \"{}\"\n",
         aliases_path.to_string_lossy()
     );
-    let config_path = tmp.join("duetto-contractors.yaml");
+    let config_path = tmp.join("acme-contractors.yaml");
     std::fs::write(&config_path, config_yaml).expect("write config");
 
-    let cfg =
-        crate::core::config::Config::load(&config_path).expect("load duetto-contractors yaml");
+    let cfg = crate::core::config::Config::load(&config_path).expect("load acme-contractors yaml");
     let r = IdentityResolver::from_config(&cfg);
 
     // Known mapping from the YAML (canonical email match).
@@ -472,7 +471,7 @@ fn canonical_domain_absent_falls_back_to_first_seen_email() {
 fn email_domain_basic() {
     // Why: regression guard for the helper backing the Tier-3 domain gate
     // (#2253).
-    assert_eq!(email_domain("ops+snyk@Duetto.COM"), "duetto.com");
+    assert_eq!(email_domain("ops+snyk@Example.COM"), "example.com");
     assert_eq!(email_domain("no-at-symbol"), "");
     // Only the last `@` delimits the domain.
     assert_eq!(email_domain("weird@name@example.org"), "example.org");
@@ -482,8 +481,8 @@ fn email_domain_basic() {
 /// NOT collapse into one identity via the Tier-3 fuzzy pass.
 ///
 /// Before the fix, Tier 3 scored Jaro-Winkler on the FULL email string, so
-/// `jaro_winkler("ops+snyk@duettoresearch.com", "jenkins@duettoresearch.com")`
-/// = 0.857 ≥ 0.85 (the shared 18-char domain suffix alone cleared the bar),
+/// `jaro_winkler("ops+snyk@analytics-research.example.com", "jenkins@analytics-research.example.com")`
+/// = 0.853 ≥ 0.85 (the shared 30-char domain suffix alone cleared the bar),
 /// misattributing every Snyk-bot commit to "Jenkins CI". Comparing
 /// local-parts under a domain-equality gate keeps them distinct.
 #[test]
@@ -491,7 +490,7 @@ fn tier3_does_not_merge_bots_sharing_domain_suffix() {
     let team = TeamConfig {
         members: vec![TeamMember {
             name: "Jenkins CI".into(),
-            email: "jenkins@duettoresearch.com".into(),
+            email: "jenkins@analytics-research.example.com".into(),
             aliases: vec![],
         }],
         aliases: HashMap::new(),
@@ -502,19 +501,21 @@ fn tier3_does_not_merge_bots_sharing_domain_suffix() {
     // Sanity: the pre-fix root cause really did clear the threshold on the
     // full-string comparison, so this test is guarding a real regression.
     assert!(
-        jaro_winkler("ops+snyk@duettoresearch.com", "jenkins@duettoresearch.com")
-            >= DEFAULT_SIMILARITY_THRESHOLD,
+        jaro_winkler(
+            "ops+snyk@analytics-research.example.com",
+            "jenkins@analytics-research.example.com"
+        ) >= DEFAULT_SIMILARITY_THRESHOLD,
         "precondition: full-string similarity should exceed the threshold"
     );
 
-    let (name, email) = r.resolve("Snyk Bot", "ops+snyk@duettoresearch.com");
+    let (name, email) = r.resolve("Snyk Bot", "ops+snyk@analytics-research.example.com");
     assert_ne!(
         name, "Jenkins CI",
         "Snyk bot must not be misattributed to Jenkins CI (#2253)"
     );
     // The unrelated bot falls through unchanged.
     assert_eq!(name, "Snyk Bot");
-    assert_eq!(email, "ops+snyk@duettoresearch.com");
+    assert_eq!(email, "ops+snyk@analytics-research.example.com");
 }
 
 /// The #2253 fix must not over-tighten: a genuine same-person match — same
@@ -940,7 +941,7 @@ fn issue_2253_domain_gate_intact_when_fuzzy_enabled() {
         members: vec![
             TeamMember {
                 name: "Jenkins CI".into(),
-                email: "jenkins@duettoresearch.com".into(),
+                email: "jenkins@analytics-research.example.com".into(),
                 aliases: vec![],
             },
             TeamMember {
@@ -957,13 +958,15 @@ fn issue_2253_domain_gate_intact_when_fuzzy_enabled() {
 
     // Shared domain suffix alone must NOT merge two unrelated bots (#2253).
     assert!(
-        jaro_winkler("ops+snyk@duettoresearch.com", "jenkins@duettoresearch.com")
-            >= DEFAULT_SIMILARITY_THRESHOLD,
+        jaro_winkler(
+            "ops+snyk@analytics-research.example.com",
+            "jenkins@analytics-research.example.com"
+        ) >= DEFAULT_SIMILARITY_THRESHOLD,
         "precondition: full-string similarity clears the threshold"
     );
-    let (n, e) = r.resolve("Snyk Bot", "ops+snyk@duettoresearch.com");
+    let (n, e) = r.resolve("Snyk Bot", "ops+snyk@analytics-research.example.com");
     assert_eq!(n, "Snyk Bot");
-    assert_eq!(e, "ops+snyk@duettoresearch.com");
+    assert_eq!(e, "ops+snyk@analytics-research.example.com");
 
     // ...while a genuine same-domain, near-identical local-part still matches.
     let (n, e) = r.resolve("acoopr", "alice.coopr@acme.com");

@@ -538,8 +538,9 @@ impl IdentityResolver {
         //    LOCAL-PARTS only, and only when both addresses share the same
         //    domain (issue #2253). Comparing full email strings let a long
         //    shared domain suffix alone clear the 0.85 threshold — e.g.
-        //    jaro_winkler("ops+snyk@duettoresearch.com",
-        //    "jenkins@duettoresearch.com") = 0.857 — merging unrelated bots.
+        //    jaro_winkler("ops+snyk@analytics-research.example.com",
+        //    "jenkins@analytics-research.example.com") = 0.853 — merging
+        //    unrelated bots.
         //    Gating on domain equality + local-part comparison removes that
         //    false-positive class while keeping genuine same-domain,
         //    near-identical-local-part matches.

@@ -193,8 +193,8 @@ fn configured_pair(
 /// Resolve one repository entry to the GitHub `(owner, repo)` its API calls
 /// target.
 ///
-/// Why (#266): the config `name` is a report label. `duetto-repos` lives at
-/// `duettoresearch/duetto`, so `org + name` 404'd on every PR fetch.
+/// Why (#266): the config `name` is a report label. `acme-repos` lives at
+/// `acme-org/monolith`, so `org + name` 404'd on every PR fetch.
 /// What: precedence, first match wins:
 /// 1. the entry's `github_repo: owner/name`;
 /// 2. the clone's `origin` remote, when it is a GitHub URL;
