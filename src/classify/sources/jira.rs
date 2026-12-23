@@ -395,7 +395,7 @@ mod tests {
     /// Why: the old unbounded `\d+` regex over-matched trailing digit runs —
     /// `UIARCH-32885` was extracted from "per UIARCH-3288 followed by 5"
     /// instead of the correct `UIARCH-3288` (issue #285, live repro against
-    /// duettoresearch.atlassian.net).
+    /// example.atlassian.net).
     /// What: asserts the correct key is extracted when the JIRA key is
     /// immediately followed by whitespace and then more digits.
     /// Test: pure regex, no HTTP.

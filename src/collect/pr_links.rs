@@ -265,7 +265,7 @@ mod tests {
         let mut db = Database::open_in_memory().expect("db");
         insert_pr(
             db.connection(),
-            "pacerevenue/rates",
+            "globex/rates",
             7,
             "fix rounding",
             "fix-rounding",
@@ -274,7 +274,7 @@ mod tests {
             db.connection(),
             "uuid-1",
             "PLA-1",
-            "https://github.com/pacerevenue/rates/pull/7",
+            "https://github.com/globex/rates/pull/7",
         );
         insert_linear_issue(
             db.connection(),
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(
             links(&db),
             vec![(
-                "pacerevenue/rates".into(),
+                "globex/rates".into(),
                 7,
                 "PLA-1".into(),
                 "attachment".into()
@@ -302,7 +302,7 @@ mod tests {
         let mut db = Database::open_in_memory().expect("db");
         insert_pr(
             db.connection(),
-            "pacerevenue/rates",
+            "globex/rates",
             8,
             "PLA-3: fix rounding",
             "x",
@@ -323,12 +323,7 @@ mod tests {
         link_pull_requests(db.connection_mut()).expect("link");
         assert_eq!(
             links(&db),
-            vec![(
-                "pacerevenue/rates".into(),
-                8,
-                "PLA-3".into(),
-                "title".into()
-            )]
+            vec![("globex/rates".into(), 8, "PLA-3".into(), "title".into())]
         );
     }
 
@@ -337,19 +332,19 @@ mod tests {
     #[test]
     fn attachment_repository_matches_case_insensitively() {
         let mut db = Database::open_in_memory().expect("db");
-        insert_pr(db.connection(), "PaceRevenue/Rates", 9, "misc", "misc");
+        insert_pr(db.connection(), "Globex/Rates", 9, "misc", "misc");
         insert_linear_issue(
             db.connection(),
             "uuid-1",
             "PLA-1",
-            "https://github.com/pacerevenue/rates/pull/9",
+            "https://github.com/globex/rates/pull/9",
         );
 
         link_pull_requests(db.connection_mut()).expect("link");
         assert_eq!(
             links(&db),
             vec![(
-                "PaceRevenue/Rates".into(),
+                "Globex/Rates".into(),
                 9,
                 "PLA-1".into(),
                 "attachment".into()
@@ -360,12 +355,12 @@ mod tests {
     #[test]
     fn relinking_is_idempotent() {
         let mut db = Database::open_in_memory().expect("db");
-        insert_pr(db.connection(), "pacerevenue/rates", 7, "misc", "misc");
+        insert_pr(db.connection(), "globex/rates", 7, "misc", "misc");
         insert_linear_issue(
             db.connection(),
             "uuid-1",
             "PLA-1",
-            "https://github.com/pacerevenue/rates/pull/7",
+            "https://github.com/globex/rates/pull/7",
         );
         assert_eq!(link_pull_requests(db.connection_mut()).expect("first"), 1);
         assert_eq!(link_pull_requests(db.connection_mut()).expect("second"), 1);
@@ -376,12 +371,12 @@ mod tests {
     #[test]
     fn removed_attachment_drops_its_link() {
         let mut db = Database::open_in_memory().expect("db");
-        insert_pr(db.connection(), "pacerevenue/rates", 7, "misc", "misc");
+        insert_pr(db.connection(), "globex/rates", 7, "misc", "misc");
         insert_linear_issue(
             db.connection(),
             "uuid-1",
             "PLA-1",
-            "https://github.com/pacerevenue/rates/pull/7",
+            "https://github.com/globex/rates/pull/7",
         );
         assert_eq!(link_pull_requests(db.connection_mut()).expect("first"), 1);
 
@@ -396,7 +391,7 @@ mod tests {
     #[test]
     fn changed_title_drops_the_old_title_link() {
         let mut db = Database::open_in_memory().expect("db");
-        insert_pr(db.connection(), "pacerevenue/rates", 8, "PLA-3: fix", "x");
+        insert_pr(db.connection(), "globex/rates", 8, "PLA-3: fix", "x");
         for id in ["PLA-3", "PLA-4"] {
             upsert_work_item(db.connection(), &work_item(id)).expect("work item");
         }
@@ -408,12 +403,7 @@ mod tests {
         assert_eq!(link_pull_requests(db.connection_mut()).expect("second"), 1);
         assert_eq!(
             links(&db),
-            vec![(
-                "pacerevenue/rates".into(),
-                8,
-                "PLA-4".into(),
-                "title".into()
-            )]
+            vec![("globex/rates".into(), 8, "PLA-4".into(), "title".into())]
         );
     }
 

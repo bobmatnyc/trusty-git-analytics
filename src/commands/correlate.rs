@@ -114,7 +114,7 @@ mod tests {
             "INSERT INTO pull_requests \
              (provider, repository, pr_number, title, author, state, created_at, \
               commit_shas, head_ref) \
-             VALUES ('github', 'pacerevenue/rates', ?1, ?2, 'ada', 'merged', \
+             VALUES ('github', 'globex/rates', ?1, ?2, 'ada', 'merged', \
                      '2026-03-02T00:00:00Z', '[]', ?3)",
             params![n, title, head_ref],
         )
@@ -158,7 +158,7 @@ mod tests {
         insert_pr(c, 1, "PLA-1: fix rounding", "fix-rounding");
         insert_pr(c, 2, "tidy rates", "feature/PLA-2-tidy");
         insert_pr(c, 3, "misc", "misc");
-        insert_attachment(c, "PLA-3", "https://github.com/pacerevenue/rates/pull/3");
+        insert_attachment(c, "PLA-3", "https://github.com/globex/rates/pull/3");
         insert_pr(c, 4, "chore: bump deps", "deps");
         insert_pr(c, 5, "PLA-99: unknown ticket", "x");
         drop(db);
@@ -217,8 +217,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = seeded_file(&dir);
         let config: Config = serde_yaml::from_str(
-            "repositories:\n  - path: /src/rates\n    github_repo: pacerevenue/rates\n\
-             linear:\n  repos: [pacerevenue]\n",
+            "repositories:\n  - path: /src/rates\n    github_repo: globex/rates\n\
+             linear:\n  repos: [globex]\n",
         )
         .expect("yaml");
         let report = |p: &Path| {

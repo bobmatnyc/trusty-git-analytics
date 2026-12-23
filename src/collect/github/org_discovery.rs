@@ -286,24 +286,24 @@ mod tests {
 
         // orgs list only.
         assert_eq!(
-            effective_orgs(None, &mk_repos(&["acme", "hotstats"])),
-            vec!["acme".to_string(), "hotstats".to_string()]
+            effective_orgs(None, &mk_repos(&["acme", "initech"])),
+            vec!["acme".to_string(), "initech".to_string()]
         );
 
         // Both set, no overlap → orgs first, then org appended.
         assert_eq!(
-            effective_orgs(Some("singularorg"), &mk_repos(&["acme", "hotstats"])),
+            effective_orgs(Some("singularorg"), &mk_repos(&["acme", "initech"])),
             vec![
                 "acme".to_string(),
-                "hotstats".to_string(),
+                "initech".to_string(),
                 "singularorg".to_string()
             ]
         );
 
         // Overlap: singular `org` already in `orgs` → deduplicated.
         assert_eq!(
-            effective_orgs(Some("acme"), &mk_repos(&["acme", "hotstats"])),
-            vec!["acme".to_string(), "hotstats".to_string()]
+            effective_orgs(Some("acme"), &mk_repos(&["acme", "initech"])),
+            vec!["acme".to_string(), "initech".to_string()]
         );
 
         // Empty string org is dropped.

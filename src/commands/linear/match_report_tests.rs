@@ -23,8 +23,8 @@ fn parse(argv: &[&str]) -> Result<MatchReportArgs, clap::Error> {
 
 fn config() -> Config {
     serde_yaml::from_str(
-        "repositories:\n  - path: /src/rates\n    github_repo: pacerevenue/rates\n\
-         linear:\n  repos: [pacerevenue]\n",
+        "repositories:\n  - path: /src/rates\n    github_repo: globex/rates\n\
+         linear:\n  repos: [globex]\n",
     )
     .expect("yaml")
 }

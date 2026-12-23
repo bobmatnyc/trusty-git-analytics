@@ -118,17 +118,17 @@ fn origin_https_remote_sets_the_fetch_target() {
     assert_eq!(slug(&r, None), pair("real-org", "real-repo"));
 }
 
-/// Why: closure condition 2 — the duetto case. `name` is a report label.
-/// What: `name: duetto-repos`, `org: duettoresearch`, origin
-/// `duettoresearch/duetto`, through the collector's entry point.
+/// Why: closure condition 2 — the monolith case. `name` is a report label.
+/// What: `name: acme-repos`, `org: acme-org`, origin
+/// `acme-org/monolith`, through the collector's entry point.
 /// Test: this test.
 #[test]
 fn remote_named_differently_from_name_fetches_the_remote() {
     let d = tempfile::tempdir().expect("tmp");
-    init_clone(d.path(), Some("git@github.com:duettoresearch/duetto.git"));
-    let r = entry(d.path(), "duetto-repos", Some("duettoresearch"));
+    init_clone(d.path(), Some("git@github.com:acme-org/monolith.git"));
+    let r = entry(d.path(), "acme-repos", Some("acme-org"));
     let got = resolved(&GithubConfig::default(), &[r], &[]);
-    assert_eq!(got, vec![("duettoresearch".into(), "duetto".into())]);
+    assert_eq!(got, vec![("acme-org".into(), "monolith".into())]);
 }
 
 /// Why: closure condition 3 — no origin falls back to org + name, loudly.
@@ -190,9 +190,9 @@ fn same_named_clones_under_two_orgs_resolve_distinctly() {
 #[test]
 fn github_repo_field_parses_from_yaml() {
     let r: RepositoryConfig =
-        serde_yaml::from_str("path: /x\nname: duetto-repos\ngithub_repo: duettoresearch/duetto\n")
+        serde_yaml::from_str("path: /x\nname: acme-repos\ngithub_repo: acme-org/monolith\n")
             .expect("parse");
-    assert_eq!(r.github_repo.as_deref(), Some("duettoresearch/duetto"));
+    assert_eq!(r.github_repo.as_deref(), Some("acme-org/monolith"));
     let r: RepositoryConfig = serde_yaml::from_str("path: /x\n").expect("parse");
     assert_eq!(r.github_repo, None);
 }
@@ -283,8 +283,8 @@ fn origin_differing_from_config_warns_naming_both() {
 
 /// Why: the brief's acceptance test — with `github_repo` set, collection
 /// targets it over both `name` and a conflicting origin.
-/// What: YAML entry `name: duetto-repos`, `org: duettoresearch`,
-/// `github_repo: duettoresearch/duetto`, origin pointing elsewhere, through
+/// What: YAML entry `name: acme-repos`, `org: acme-org`,
+/// `github_repo: acme-org/monolith`, origin pointing elsewhere, through
 /// the collector's entry point.
 /// Test: this test.
 #[test]
@@ -292,10 +292,10 @@ fn github_repo_overrides_name_and_origin_for_collection() {
     let d = tempfile::tempdir().expect("tmp");
     init_clone(d.path(), Some("git@github.com:someone/fork.git"));
     let yaml = format!(
-        "path: {}\nname: duetto-repos\norg: duettoresearch\ngithub_repo: duettoresearch/duetto\n",
+        "path: {}\nname: acme-repos\norg: acme-org\ngithub_repo: acme-org/monolith\n",
         d.path().display()
     );
     let r: RepositoryConfig = serde_yaml::from_str(&yaml).expect("parse");
     let got = resolved(&GithubConfig::default(), &[r], &[]);
-    assert_eq!(got, vec![("duettoresearch".into(), "duetto".into())]);
+    assert_eq!(got, vec![("acme-org".into(), "monolith".into())]);
 }

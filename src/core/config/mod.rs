@@ -355,8 +355,8 @@ pub struct RepositoryConfig {
     /// Explicit GitHub `owner/name` for this repository's API calls.
     ///
     /// #266: overrides the `origin` remote and `org` + `name`, for clones
-    /// whose label differs from their GitHub repo (`duetto-repos` lives at
-    /// `duettoresearch/duetto`). Same key as gitflow-analytics' YAML.
+    /// whose label differs from their GitHub repo (`acme-repos` lives at
+    /// `acme-org/monolith`). Same key as gitflow-analytics' YAML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
 
@@ -617,7 +617,7 @@ pub struct ClassificationConfig {
     /// classification:
     ///   repo_categories:
     ///     mcp-services: internal_tooling
-    ///     duetto-playwright-e2e: qa
+    ///     acme-playwright-e2e: qa
     /// ```
     /// Test: `classify::pipeline_repo_map_tests`.
     ///
@@ -1220,7 +1220,7 @@ pub struct GithubConfig {
 
     /// Multi-org list for org-wide PR discovery (issue #742).
     ///
-    /// Each entry is an org slug (e.g. `duettoresearch`). When
+    /// Each entry is an org slug (e.g. `acme-org`). When
     /// [`Self::discover_orgs`] is `true`, the collection pipeline calls
     /// `GET /orgs/{org}/repos` for every entry and unions the discovered repos
     /// with those resolved from `repositories[]`. Merged with the singular
@@ -2198,16 +2198,16 @@ mod tests {
 
     /// Why: `github.orgs: [a, b]` must round-trip through serde so multi-org
     /// configs are parsed correctly.
-    /// What: deserialize a YAML snippet with `orgs: [duettoresearch, hotstats]`
+    /// What: deserialize a YAML snippet with `orgs: [acme-org, initech]`
     /// and assert both entries are present.
     /// Test: pure deserialization.
     #[test]
     fn github_config_serde_orgs_list() {
-        let yaml = "token: ghp_test\norgs:\n  - duettoresearch\n  - hotstats\nfetch_prs: true\n";
+        let yaml = "token: ghp_test\norgs:\n  - acme-org\n  - initech\nfetch_prs: true\n";
         let cfg: GithubConfig = serde_yaml::from_str(yaml).expect("parse");
         assert_eq!(
             cfg.orgs,
-            vec!["duettoresearch".to_string(), "hotstats".to_string()]
+            vec!["acme-org".to_string(), "initech".to_string()]
         );
         assert!(cfg.org.is_none(), "org (singular) must be None");
     }

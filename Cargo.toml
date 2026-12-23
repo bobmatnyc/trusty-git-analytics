@@ -156,7 +156,7 @@ name = "tga"
 # honours enabled:false and the custom taxonomy) and #169 (repo map v2: floor mode,
 # path-prefix keys, unmatched-key warning). The stricter `repo_categories` key
 # checks are recorded as a `Breaking` changelog entry, not a major bump.
-version = "10.15.1"
+version = "10.15.2"
 publish = true
 edition = "2021"
 # Aligned with the workspace MSRV (1.94) per #254. Required for
@@ -172,20 +172,22 @@ homepage = "https://trustytools.dev"
 keywords = ["git", "analytics", "productivity", "developer-metrics"]
 categories = ["command-line-utilities", "development-tools"]
 readme = "README.md"
-exclude = [
-    ".claude/*",
-    ".claude-mpm/*",
-    ".fastembed_cache/*",
-    ".github/*",
-    "configs/*",
-    # The 9 MB recorded-history corpus and the two tests that read it stay in
-    # the repository only; a crates.io tarball ships neither.
-    "tests/fixtures/*",
-    "tests/corpus_fixture/*",
-    "tests/agentic_detection_corpus.rs",
-    "tests/agentic_detection_corpus_configured.rs",
-    # #111: reads the same corpus plus its golden dump from tests/fixtures.
-    "tests/classify_byte_identical.rs",
+# #341 (10.15.2): an allow-list, not an exclude list. The crates.io tarball
+# carries only what builds the library and binary, plus the README, license
+# and changelog. Agent and editor config, the website, docs, scripts, tests,
+# benches and the workspace's other crates stay in the repository. Cargo adds
+# Cargo.toml and Cargo.lock itself and drops the test and bench targets whose
+# files are absent.
+include = [
+    "/src/**",
+    # Embedded with `include_str!` by src/main.rs (the CLI help).
+    "/help.yaml",
+    # Embedded with `include_str!` by the lib test
+    # `classify::tiers::jev_round3_tests::residual_risk_note_lists_every_exempt_suffix`.
+    "/docs/requirements/configuration.md",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
 ]
 
 [[bin]]

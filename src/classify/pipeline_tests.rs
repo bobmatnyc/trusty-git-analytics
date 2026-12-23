@@ -809,10 +809,11 @@ fn source_aware_default_model_selection() {
 }
 
 /// Why: #272 — a repo bound to Linear (`linear.repos`) must resolve its
-/// ticket keys against Linear only. FLYR's `PLA-` collides with a JIRA prefix.
+/// ticket keys against Linear only. The bound workspace's `PLA-` collides
+/// with a JIRA prefix.
 /// What: a JIRA source is configured; `PLA-12` in the bound repo `pla-app`
 /// must never be fetched from JIRA (`expect(0)`), while `PLA-13` in the
-/// unbound repo `duetto` still is (`expect(1)`), as before.
+/// unbound repo `monolith` still is (`expect(1)`), as before.
 /// Test: in-memory DB + wiremock; no LLM tier.
 #[tokio::test]
 async fn pipeline_bound_repo_never_reaches_jira() {
@@ -870,7 +871,7 @@ async fn pipeline_bound_repo_never_reaches_jira() {
     };
     let mut db = Database::open_in_memory().expect("db");
     db_insert(&db, "sha-bound", "PLA-12 tune the rates", "pla-app");
-    db_insert(&db, "sha-free", "PLA-13 tune the rates", "duetto");
+    db_insert(&db, "sha-free", "PLA-13 tune the rates", "monolith");
 
     let config: Config =
         serde_yaml::from_str("linear:\n  repos: [pla-app]\n").expect("yaml parses");
