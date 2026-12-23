@@ -1,7 +1,7 @@
 //! `fact_linear_closed_weekly`: closed Linear issues per developer per ISO
 //! week (#272, migration v42).
 //!
-//! Why: cto-reports reads FLYR ticket throughput per engineer per week.
+//! Why: cto-reports reads Linear ticket throughput per engineer per week.
 //! What: [`closed_issues`] reads the closed issues with their assignee
 //! matched to a tga developer ([`super::developer`]); [`rebuild_closed_weekly`]
 //! buckets them by the ISO week of `completed_at` in UTC and replaces the

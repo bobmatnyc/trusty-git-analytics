@@ -809,7 +809,8 @@ fn source_aware_default_model_selection() {
 }
 
 /// Why: #272 — a repo bound to Linear (`linear.repos`) must resolve its
-/// ticket keys against Linear only. FLYR's `PLA-` collides with a JIRA prefix.
+/// ticket keys against Linear only. The bound workspace's `PLA-` collides
+/// with a JIRA prefix.
 /// What: a JIRA source is configured; `PLA-12` in the bound repo `pla-app`
 /// must never be fetched from JIRA (`expect(0)`), while `PLA-13` in the
 /// unbound repo `monolith` still is (`expect(1)`), as before.
