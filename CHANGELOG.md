@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.15.1] — 2026-12-23
+
+### Fixed
+
+- `tga collect` / `tga analyze` now retry a fetch that fails with `unexpected EOF` or `early EOF` (for example `unexpected EOF; class=Http (34)` on a large pack), under the existing #262 retry policy, instead of failing the run after one attempt (#341).
+
 ## [10.15.0] — 2026-12-15
 
 ### Added
