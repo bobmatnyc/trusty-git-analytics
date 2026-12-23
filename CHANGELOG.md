@@ -6,6 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.15.2] — 2026-12-23
+
+### Changed
+
+- The crates.io package now holds only the sources, the embedded help and migrations, the README, the license and this changelog. Agent and editor configuration, the website, docs, scripts, tests and benches stay in the repository (#341).
+- Test fixtures and code comments use placeholder emails, organisations and repository names (`example.com`, `acme-org`) instead of real ones. No behaviour change.
+
 ## [10.15.1] — 2026-12-23
 
 ### Fixed
@@ -152,7 +159,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - Every HTTP client (collect: GitHub, Bitbucket, JIRA, Linear, Azure DevOps, Notion; classify: LLM tier, JEV, external ticket sources) is now built through one shared builder with a 10 s connect timeout and a bounded total timeout (30 s for API calls, 120 s for LLM calls). The LLM tier and ticket-source lookups previously had no timeout, so a stalled endpoint could hang `tga classify` ([#255](https://github.com/bobmatnyc/trusty-git-analytics/issues/255)).
-- GitHub PR, review and deployment collection now takes each repository's `owner/name` from the clone's `origin` remote first, and falls back to `org` + `name` only when `origin` is missing or not GitHub, with a per-repo warning. A repository whose `name` differs from its GitHub repo (for example `duetto-repos` at `duettoresearch/duetto`) no longer 404s. A new optional per-repo `github_repo: owner/name` key overrides both, and `Config::load` rejects a value that is not `owner/name`. When `origin` matches the configured `org`/`name` in another letter case, the configured spelling is kept so stored PR rows keep their key, and targets are deduplicated case-insensitively ([#266](https://github.com/bobmatnyc/trusty-git-analytics/issues/266)).
+- GitHub PR, review and deployment collection now takes each repository's `owner/name` from the clone's `origin` remote first, and falls back to `org` + `name` only when `origin` is missing or not GitHub, with a per-repo warning. A repository whose `name` differs from its GitHub repo (for example `acme-repos` at `acme-org/monolith`) no longer 404s. A new optional per-repo `github_repo: owner/name` key overrides both, and `Config::load` rejects a value that is not `owner/name`. When `origin` matches the configured `org`/`name` in another letter case, the configured spelling is kept so stored PR rows keep their key, and targets are deduplicated case-insensitively ([#266](https://github.com/bobmatnyc/trusty-git-analytics/issues/266)).
 
 ## [10.7.0] — 2026-11-12
 
@@ -918,7 +925,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   carrying the HTTP status and Bitbucket's own explanation, a rate limit as
   `CollectError::Throttled` with any `Retry-After` hint, and the 5 000-repository
   page cap logs that the set is partial. (#5220)
-- Commits classified by an older AI detector are re-classified on the next `tga collect` instead of keeping the retired detector's verdict forever ([#6748](https://github.com/bobmatnyc/trusty-tools/issues/6748)). Around 700 commits carrying a literal AI trailer sat at `is_ai_assisted = 0` in a downstream warehouse because they were walked before the #1334 detection fix landed; the discriminator was ingest date, not message content, and the consumer could not repair them because `fact_commits` has no message column ([duettoresearch/cto-reports#140](https://github.com/duettoresearch/cto-reports/issues/140)).
+- Commits classified by an older AI detector are re-classified on the next `tga collect` instead of keeping the retired detector's verdict forever ([#6748](https://github.com/bobmatnyc/trusty-tools/issues/6748)). Around 700 commits carrying a literal AI trailer sat at `is_ai_assisted = 0` in a downstream warehouse because they were walked before the #1334 detection fix landed; the discriminator was ingest date, not message content, and the consumer could not repair them because `fact_commits` has no message column.
   - Migration v28 adds `commits.ai_detector_version`, defaulting to 0. Every row in an existing database therefore sorts as older than the shipped detector generation and is re-classified once; rows already at the current generation are never re-read. The composite index `(ai_detector_version, id)` and the query's matching `ORDER BY` keep the settled-corpus scan an index range walk over the stale rows only — no sort, and no full table read of every commit message. The query pins the index with `INDEXED BY`, because the statistics on a settled corpus leave an unpinned planner free to choose a full scan instead.
   - `DETECTOR_VERSION` is a hand-maintained constant. Nothing ties it to the marker table, so a change to the marker set that forgets to bump it silently skips re-classification; bump it in the same change that alters what the detector returns.
   - The pass runs in 1000-row batches, one transaction each, so an interrupted run leaves every completed batch stamped and the next `tga collect` finishes the remainder. A row's verdict and its generation are written by the same statement, so neither can be stored without the other.
@@ -2285,8 +2292,8 @@ identity-resolution honesty, and a clean CI gate.
   `CollectError` references are fully qualified; private items
   (`Self::members`, `Database::apply_pragmas`) use code formatting instead
   of doc-links. `cargo doc --no-deps` is now warning-free.
-- **`duetto_contractors_config_resolves` identity resolver test** —
-  Verified passing against the bundled `configs/duetto-contractors.yaml`
+- **`acme_contractors_config_resolves` identity resolver test** —
+  Verified passing against the bundled `configs/acme-contractors.yaml`
   fixture; "Pedro Silva" and the other listed contractors resolve
   correctly via the configured alias map.
 
