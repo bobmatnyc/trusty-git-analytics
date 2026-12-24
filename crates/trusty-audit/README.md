@@ -454,7 +454,7 @@ taudit distribute \
   --template cast \
   --prompt-for-key \
   --repos ./client-repos.txt \
-  --out ~/duetto/audit
+  --out ~/trusty-audit
 ```
 
 - `--prompt-for-key` ships no credential. The generated config carries a blank
