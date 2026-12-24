@@ -567,9 +567,9 @@ mod tests {
         insert_author(
             &db,
             "A",
-            "100000001+pedrosilvaextern@users.noreply.github.com",
+            "100000001+testymctestfaceextern@users.noreply.github.com",
         );
-        insert_author(&db, "B", "pedrosilvaextern@researchco.example");
+        insert_author(&db, "B", "testymctestfaceextern@researchco.example");
         let out =
             detect_noise_patterns(db.connection(), Some("researchco.example")).expect("detect");
         assert!(
