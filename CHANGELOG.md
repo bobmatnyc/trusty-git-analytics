@@ -2294,7 +2294,7 @@ identity-resolution honesty, and a clean CI gate.
   of doc-links. `cargo doc --no-deps` is now warning-free.
 - **`acme_contractors_config_resolves` identity resolver test** —
   Verified passing against the bundled `configs/acme-contractors.yaml`
-  fixture; "Pedro Silva" and the other listed contractors resolve
+  fixture; "Testy McTestface" and the other listed contractors resolve
   correctly via the configured alias map.
 
 ### Documentation

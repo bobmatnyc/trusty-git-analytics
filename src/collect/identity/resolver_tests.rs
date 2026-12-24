@@ -169,29 +169,29 @@ fn unknown_author_passthrough() {
 fn multiple_emails_same_person() {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     map.insert(
-        "Pedro Silva".to_string(),
+        "Testy McTestface".to_string(),
         vec![
-            "pedro.silva@researchco.example".into(),
-            "100000001+pedrosilvaextern@users.noreply.github.com".into(),
-            "pedro@personal.dev".into(),
+            "testy.mctestface@researchco.example".into(),
+            "100000001+testymctestfaceextern@users.noreply.github.com".into(),
+            "testy@personal.dev".into(),
         ],
     );
     let r = IdentityResolver::from_alias_map(&map);
 
-    let (n1, e1) = r.resolve("Pedro Silva", "pedro.silva@researchco.example");
+    let (n1, e1) = r.resolve("Testy McTestface", "testy.mctestface@researchco.example");
     let (n2, e2) = r.resolve(
-        "pedrosilvaextern",
-        "100000001+pedrosilvaextern@users.noreply.github.com",
+        "testymctestfaceextern",
+        "100000001+testymctestfaceextern@users.noreply.github.com",
     );
-    let (n3, e3) = r.resolve("P. Silva", "pedro@personal.dev");
+    let (n3, e3) = r.resolve("T. McTestface", "testy@personal.dev");
 
-    assert_eq!(n1, "Pedro Silva");
-    assert_eq!(n2, "Pedro Silva");
-    assert_eq!(n3, "Pedro Silva");
+    assert_eq!(n1, "Testy McTestface");
+    assert_eq!(n2, "Testy McTestface");
+    assert_eq!(n3, "Testy McTestface");
     // Canonical email is the first email-looking alias for each.
-    assert_eq!(e1, "pedro.silva@researchco.example");
-    assert_eq!(e2, "pedro.silva@researchco.example");
-    assert_eq!(e3, "pedro.silva@researchco.example");
+    assert_eq!(e1, "testy.mctestface@researchco.example");
+    assert_eq!(e2, "testy.mctestface@researchco.example");
+    assert_eq!(e3, "testy.mctestface@researchco.example");
 }
 
 /// Verify resolution end-to-end through `Config::load` + external
@@ -216,20 +216,20 @@ fn acme_contractors_config_resolves() {
     // fuzzy match on email-local-part, non-email handle alias).
     let aliases_yaml = r#"
 developers:
-  - name: "Pedro Silva"
-    primary_email: "pedro.silva@researchco.example"
+  - name: "Testy McTestface"
+    primary_email: "testy.mctestface@researchco.example"
     aliases:
-      - "100000001+pedrosilvaextern@users.noreply.github.com"
-  - name: "Rohan Mehta"
-    primary_email: "rohan.mehta@researchco.example"
+      - "100000001+testymctestfaceextern@users.noreply.github.com"
+  - name: "Sample McExampleson"
+    primary_email: "sample.mcexampleson@researchco.example"
     aliases:
-      - "Rohan.Mehta-c@researchco.example"
-      - "rohan-extern"
-  - name: "Kiran Anand Kumar Nayak"
-    primary_email: "kiran.nayak@researchco.example"
+      - "Sample.McExampleson-c@researchco.example"
+      - "sample-extern"
+  - name: "Mocky Fake Stub Fakerson"
+    primary_email: "mocky.fakerson@researchco.example"
     aliases:
-      - "kirannayak-extern"
-      - "100000002+kirannayak-extern@users.noreply.github.com"
+      - "mockyfakerson-extern"
+      - "100000002+mockyfakerson-extern@users.noreply.github.com"
 "#;
     let aliases_path = tmp.join("aliases.yaml");
     std::fs::write(&aliases_path, aliases_yaml).expect("write aliases");
@@ -245,16 +245,16 @@ developers:
     let r = IdentityResolver::from_config(&cfg);
 
     // Known mapping from the YAML (canonical email match).
-    let (n, _) = r.resolve("whoever", "pedro.silva@researchco.example");
-    assert_eq!(n, "Pedro Silva");
+    let (n, _) = r.resolve("whoever", "testy.mctestface@researchco.example");
+    assert_eq!(n, "Testy McTestface");
 
     // Case-insensitive variant of an explicitly listed alias.
-    let (n, _) = r.resolve("whoever", "Rohan.Mehta-c@researchco.example");
-    assert_eq!(n, "Rohan Mehta");
+    let (n, _) = r.resolve("whoever", "Sample.McExampleson-c@researchco.example");
+    assert_eq!(n, "Sample McExampleson");
 
     // Non-email login handle alias.
-    let (n, _) = r.resolve("kirannayak-extern", "noise@nowhere.test");
-    assert_eq!(n, "Kiran Anand Kumar Nayak");
+    let (n, _) = r.resolve("mockyfakerson-extern", "noise@nowhere.test");
+    assert_eq!(n, "Mocky Fake Stub Fakerson");
 }
 
 #[test]
@@ -567,15 +567,15 @@ developers:
   - name: "Joshua McFarland"
     primary_email: "joshua.mcfarland@researchco.example"
     aliases: []
-  - name: "Rohan Mehta"
-    primary_email: "rohan.mehta@researchco.example"
+  - name: "Sample McExampleson"
+    primary_email: "sample.mcexampleson@researchco.example"
     aliases:
-      - "Rohan.Mehta-c@researchco.example"
-      - "rohan-extern"
-  - name: "Pedro Silva"
-    primary_email: "pedro.silva@researchco.example"
+      - "Sample.McExampleson-c@researchco.example"
+      - "sample-extern"
+  - name: "Testy McTestface"
+    primary_email: "testy.mctestface@researchco.example"
     aliases:
-      - "100000001+pedrosilvaextern@users.noreply.github.com"
+      - "100000001+testymctestfaceextern@users.noreply.github.com"
 "#;
 
 /// The `(author_name, author_email)` pairs, modelled on the `tga.db` rows that
@@ -655,8 +655,8 @@ fn assert_roster_loaded(r: &IdentityResolver) {
          pass-through result proves nothing"
     );
     assert_eq!(
-        r.resolve("rohan-extern", "noise@nowhere.test").0,
-        "Rohan Mehta",
+        r.resolve("sample-extern", "noise@nowhere.test").0,
+        "Sample McExampleson",
         "non-vacuity: declared login-handle aliases must be present"
     );
 }
@@ -722,22 +722,22 @@ fn aliases_file_gate_preserves_tier12_declared_resolutions() {
     let (r, _tmp) = resolver_from_aliases_file("");
 
     // Declared secondary email (the `-c` contractor variant) → canonical pair.
-    let (n, e) = r.resolve("whoever", "Rohan.Mehta-c@researchco.example");
-    assert_eq!(n, "Rohan Mehta");
-    assert_eq!(e, "rohan.mehta@researchco.example");
+    let (n, e) = r.resolve("whoever", "Sample.McExampleson-c@researchco.example");
+    assert_eq!(n, "Sample McExampleson");
+    assert_eq!(e, "sample.mcexampleson@researchco.example");
 
     // Declared non-email login handle.
-    let (n, e) = r.resolve("rohan-extern", "noise@nowhere.test");
-    assert_eq!(n, "Rohan Mehta");
-    assert_eq!(e, "rohan.mehta@researchco.example");
+    let (n, e) = r.resolve("sample-extern", "noise@nowhere.test");
+    assert_eq!(n, "Sample McExampleson");
+    assert_eq!(e, "sample.mcexampleson@researchco.example");
 
     // Declared GitHub noreply alias.
     let (n, e) = r.resolve(
-        "pedrosilvaextern",
-        "100000001+pedrosilvaextern@users.noreply.github.com",
+        "testymctestfaceextern",
+        "100000001+testymctestfaceextern@users.noreply.github.com",
     );
-    assert_eq!(n, "Pedro Silva");
-    assert_eq!(e, "pedro.silva@researchco.example");
+    assert_eq!(n, "Testy McTestface");
+    assert_eq!(e, "testy.mctestface@researchco.example");
 
     // Canonical email, case-folded.
     let (n, e) = r.resolve("whoever", "CRISANDRA.FONSECA@RESEARCHCO.EXAMPLE");
