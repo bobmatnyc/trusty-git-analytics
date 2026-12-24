@@ -55,10 +55,13 @@ pub mod instructions;
 
 /// Where the package lands when the operator names no directory.
 ///
-/// The owner's location, verbatim. The leading `~` is expanded by
-/// [`expand_home`] rather than by a shell, so the default holds identically
-/// when a GUI calls [`assemble`] with no shell anywhere in the picture.
-pub const DEFAULT_OUTPUT_DIR: &str = "~/duetto/audit";
+/// A home-relative directory named for the tool, so the default names no
+/// client or organisation; `--out` (CLI) or [`DistributeOptions::output_dir`]
+/// (GUI) overrides it. The leading `~` is expanded by [`expand_home`] rather
+/// than by a shell, so the default holds identically when a GUI calls
+/// [`assemble`] with no shell anywhere in the picture.
+// #345: the old default hardcoded an org name into a published crate.
+pub const DEFAULT_OUTPUT_DIR: &str = "~/trusty-audit";
 
 /// Filename of the install package.
 pub const PACKAGE_FILE_NAME: &str = "trusty-audit-install.zip";
@@ -1826,10 +1829,7 @@ api_key = "lin_api_client_a"
             return;
         };
         let path = destination(&DistributeOptions::default()).expect("resolves");
-        assert_eq!(
-            path,
-            home.join("duetto").join("audit").join(PACKAGE_FILE_NAME)
-        );
+        assert_eq!(path, home.join("trusty-audit").join(PACKAGE_FILE_NAME));
     }
 
     #[test]
@@ -1851,8 +1851,8 @@ api_key = "lin_api_client_a"
             return;
         };
         assert_eq!(
-            expand_home(Path::new("~/duetto/audit")).expect("expands"),
-            home.join("duetto").join("audit"),
+            expand_home(Path::new("~/audits/client")).expect("expands"),
+            home.join("audits").join("client"),
         );
         assert_eq!(expand_home(Path::new("~")).expect("expands"), home);
     }
