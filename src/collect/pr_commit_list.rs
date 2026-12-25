@@ -43,12 +43,18 @@ use git2::{ErrorCode, Oid, Repository, Sort};
 use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
-use crate::collect::collector::FetchOutcome;
-use crate::collect::errors::{CollectError, Result};
-use crate::collect::git::fetch::fetch_refspecs;
+use crate::collect::errors::Result;
+use crate::collect::git::fetch::{fetch_refspecs, BoundedFetch};
 
 /// Most SHAs stored for one PR; a longer list is stored `capped`.
 pub const PR_COMMIT_LIST_CAP: usize = 2000;
+
+/// Default wall-clock bound on one repository's pull-head fetch (#335).
+///
+/// An incremental `refs/pull/*` fetch takes seconds; 120 s leaves room for a
+/// large first fetch while capping a stuck one. The 12-21 weekly saw fetches
+/// fail with `unexpected EOF` after 2-7 min each. `--fetch-timeout` overrides it.
+pub const DEFAULT_PR_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The refspec that fetches every pull head into `refs/pull/N/head`.
 ///
@@ -303,7 +309,8 @@ pub struct RepoTarget {
     pub path: PathBuf,
     /// `owner/name`, as stored in `pull_requests.repository`.
     pub slug: String,
-    /// Connect and socket timeout for the fetch; `None` keeps libgit2's.
+    /// Connect and socket timeout for the fetch, clamped to
+    /// [`RunOptions::fetch_deadline`]; `None` uses the deadline (#335).
     pub fetch_timeout: Option<Duration>,
 }
 
@@ -316,6 +323,8 @@ pub struct RunOptions {
     pub remote: String,
     /// Most SHAs stored per PR.
     pub cap: usize,
+    /// #335: wall-clock bound on each repository's fetch.
+    pub fetch_deadline: Duration,
 }
 
 impl Default for RunOptions {
@@ -324,8 +333,25 @@ impl Default for RunOptions {
             fetch: true,
             remote: "origin".to_string(),
             cap: PR_COMMIT_LIST_CAP,
+            fetch_deadline: DEFAULT_PR_FETCH_TIMEOUT,
         }
     }
+}
+
+/// Per-repository fetch results of one [`run`] (#335).
+///
+/// Covers every repository whose clone opened. A timed-out or failed fetch
+/// falls back to local refs, so those repositories are still processed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FetchCounts {
+    /// The pull heads were fetched.
+    pub fetched: usize,
+    /// The fetch hit the per-repository deadline or a socket timeout.
+    pub timed_out: usize,
+    /// The fetch failed for another reason.
+    pub failed: usize,
+    /// No fetch ran: `--no-fetch`, or no such remote.
+    pub skipped: usize,
 }
 
 /// What one [`run`] did.
@@ -349,6 +375,8 @@ pub struct RunSummary {
     /// #329: merged PRs (any provider) with a NULL status after the run, from
     /// [`count_unresolved_merged`]; `None` when the run was scoped by `--repo`.
     pub unresolved_merged: Option<usize>,
+    /// #335: how each opened repository's fetch ended.
+    pub fetch: FetchCounts,
 }
 
 impl RunSummary {
@@ -376,13 +404,19 @@ impl RunSummary {
             .unwrap_or_default();
         format!(
             "pr-commits: {} repo(s), {} PR(s): {statuses}; {} row(s) changed; \
-             {} stored list(s) kept; {} PR(s) failed; {} repo(s) failed{unresolved}",
+             {} stored list(s) kept; {} PR(s) failed; {} repo(s) failed; \
+             fetch: {} fetched, {} timed out, {} failed, {} skipped{unresolved}",
             self.repos_processed,
             self.prs_examined,
             self.rows_changed,
             self.lists_kept,
             self.failed_prs,
-            self.failed_repos.len()
+            self.failed_repos.len(),
+            // #335: fetch outcomes, separate from repository failures.
+            self.fetch.fetched,
+            self.fetch.timed_out,
+            self.fetch.failed,
+            self.fetch.skipped,
         )
     }
 }
@@ -392,15 +426,19 @@ impl RunSummary {
 /// Why: #329 — a weekly job needs the lists for a repo subset, and one bad
 /// repository or PR must not stop the rest.
 /// What: per target, opens the clone, fetches [`PULL_HEAD_REFSPEC`] when
-/// `opts.fetch` (a failed fetch fails the repository; a remote that does not
-/// exist is skipped and local refs are used), reads `is_shallow()` once, then
-/// computes and stores each PR. When no fetch ran successfully (`--no-fetch`
-/// or the `Skipped` path), a computed `head_missing` never replaces a stored
-/// `complete` or `capped` list: the list is kept and counted in
-/// `lists_kept`, since a pull ref absent locally may still exist upstream. A repository failure is logged with `warn!`, recorded in
+/// `opts.fetch`, bounded by `opts.fetch_deadline` (#335). A fetch that times
+/// out or fails is logged with one `warn!` naming the repository, and the
+/// repository then uses its local refs, like a remote that does not exist.
+/// Each outcome is counted in `summary.fetch`. It then reads `is_shallow()`
+/// once, and computes and stores each PR. When no fetch ran successfully, a
+/// computed `head_missing` never replaces a stored `complete` or `capped`
+/// list: the list is kept and counted in `lists_kept`, since a pull ref absent
+/// locally may still exist upstream. A repository failure is logged with `warn!`, recorded in
 /// `failed_repos`, and its rows are not touched. A PR failure is logged with
 /// `warn!`, counted in `failed_prs`, and its row keeps its prior values.
 /// Test: `pr_commit_list_tests::a_failed_repo_keeps_prior_values_and_others_run`,
+/// `pr_commit_list_tests::a_stalled_fetch_times_out_and_later_repos_run`,
+/// `pr_commit_list_tests::a_failed_fetch_falls_back_to_local_refs`,
 /// `pr_commit_list_tests::a_failed_write_keeps_prior_values_and_others_run`,
 /// `pr_commit_list_tests::a_rerun_with_unchanged_refs_changes_no_rows`,
 /// `pr_commit_list_tests::without_a_fetch_head_missing_keeps_a_stored_list`.
@@ -431,20 +469,34 @@ fn run_repo(
     // #329: only a successful fetch may downgrade a stored list.
     let mut fetched = false;
     if opts.fetch {
+        // #335: bounded by the deadline; a timeout or failure falls back to
+        // local refs with one warning naming the repository.
         match fetch_refspecs(
             &repo,
             &opts.remote,
             &[PULL_HEAD_REFSPEC],
             target.fetch_timeout,
+            opts.fetch_deadline,
         )? {
-            FetchOutcome::Failed { remote, error } => {
-                return Err(CollectError::FetchFailed { remote, error });
+            BoundedFetch::Fetched => {
+                fetched = true;
+                summary.fetch.fetched += 1;
             }
-            FetchOutcome::Skipped { reason } => {
+            BoundedFetch::TimedOut { error } => {
+                warn!(repo = %target.name, %error, "pr-commits: fetch timed out; using local refs");
+                summary.fetch.timed_out += 1;
+            }
+            BoundedFetch::Failed { error } => {
+                warn!(repo = %target.name, %error, "pr-commits: fetch failed; using local refs");
+                summary.fetch.failed += 1;
+            }
+            BoundedFetch::Skipped { reason } => {
                 info!(repo = %target.name, %reason, "pr-commits: fetch skipped; using local refs");
+                summary.fetch.skipped += 1;
             }
-            _ => fetched = true,
         }
+    } else {
+        summary.fetch.skipped += 1;
     }
     let shallow = repo.is_shallow();
     let rows = load_pr_rows(conn, &target.slug)?;

@@ -103,6 +103,8 @@ commands:
         description: Only these repositories (config name or owner/name)
       - name: no-fetch
         description: Skip the pull-head fetch; use local refs
+      - name: fetch-timeout
+        description: Wall-clock limit in seconds on each repository's fetch (default 120)
   profile:
     description: Longitudinal per-contributor quality profile
   install:
