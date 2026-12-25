@@ -360,9 +360,9 @@ mod tests {
                 " acme ".to_string(),
                 "acme".to_string(),
                 String::new(),
-                "hotstats".to_string(),
+                "initech".to_string(),
             ]),
-            vec!["acme".to_string(), "hotstats".to_string()]
+            vec!["acme".to_string(), "initech".to_string()]
         );
     }
 

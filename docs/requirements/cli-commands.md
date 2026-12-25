@@ -249,6 +249,7 @@ stored the PR rows. Uses the global `--config` / `--database` flags.
 |------|---------|-------------|
 | `--repo <REPO>` | all configured | Only these repositories: a config name (or path basename) or GitHub `owner/name`. Repeatable or comma-separated. A value that matches no configured repository is an error |
 | `--no-fetch` | false | Skip the pull-head fetch and use the refs already in each clone |
+| `--fetch-timeout <SECS>` | 120 | Wall-clock limit on each repository's pull-head fetch, at least 1. A fetch that runs longer is abandoned and the repository uses its local refs (#335) |
 
 For each configured repository it fetches `+refs/pull/*/head:refs/pull/*/head`
 from `origin` (never into `refs/remotes/origin/*`, so `tga collect` does not walk
@@ -281,15 +282,35 @@ Without `--repo`, the summary ends with `unresolved_merged=N`: merged PRs of any
 provider whose status is still NULL. After a run with no failures it is 0; a
 non-zero value is also logged as a warning.
 
-A repository that cannot be opened or whose fetch fails, and a PR whose
-computation or write fails, is logged as a warning and keeps its stored values;
-the other repositories and PRs still run. A row is only written when a value
+Each repository's fetch is bounded by `--fetch-timeout` (#335). The repository's
+`fetch_timeout_secs` (default: the same limit) sets the connect and socket-read
+timeout, clamped to `--fetch-timeout`: a larger `fetch_timeout_secs` cannot
+raise the `--fetch-timeout` deadline. Every libgit2 progress, credential and
+ref-update callback aborts the fetch once the limit has passed, so a fetch ends
+within about twice the limit even when data keeps trickling in.
+
+A transient fetch failure (a dropped or refused connection, a connect or socket
+timeout, an unexpected EOF) is retried up to 2 times with the default backoff of
+`collect` (#351), and each retry is logged. The limit covers all attempts and
+the waits between them: a retry gets only the time that is left, and none starts
+once the limit is used up. After 10 consecutive repositories fail this way, the
+rest of the run uses single attempts.
+
+A fetch that still times out or fails logs one warning naming the repository;
+the repository then uses its local refs, as with `--no-fetch`, and the run
+continues. The summary counts each opened repository's fetch as `fetched`,
+`timed out`, `failed` or `skipped` (`--no-fetch`, or no `origin`). A fetch
+timeout or failure alone does not make the command exit 1.
+
+A repository that cannot be opened, and a PR whose computation or write fails,
+is logged as a warning and keeps its stored values; the other repositories and
+PRs still run. A row is only written when a value
 changes, so a re-run over unchanged refs changes 0 rows. Two configured
 repositories that resolve to the same `owner/name` (ignoring case) run once,
 with a warning. It prints one line:
 
 ```text
-pr-commits: 3 repo(s), 412 PR(s): 380 complete, 1 capped, 22 not_merged, 4 head_missing, 5 merge_sha_missing, 0 repo_shallow, 9 no_clone; 37 row(s) changed; 0 stored list(s) kept; 0 PR(s) failed; 0 repo(s) failed; unresolved_merged=0
+pr-commits: 3 repo(s), 412 PR(s): 380 complete, 1 capped, 22 not_merged, 4 head_missing, 5 merge_sha_missing, 0 repo_shallow, 9 no_clone; 37 row(s) changed; 0 stored list(s) kept; 0 PR(s) failed; 0 repo(s) failed; fetch: 3 fetched, 0 timed out, 0 failed, 0 skipped; unresolved_merged=0
 ```
 
 Exit status: 0 when every repository and PR succeeded. 1 when any repository or

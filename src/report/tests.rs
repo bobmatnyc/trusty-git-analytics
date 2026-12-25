@@ -403,7 +403,7 @@ fn weekly_activity_carries_quality_columns() {
     assert_eq!(wa.quality_tshirt, "4");
 }
 
-/// Why: issue #660 — downstream consumers (e.g. the Duetto CTO weekly org
+/// Why: issue #660 — downstream consumers (e.g. a CTO weekly org
 /// report) misreported commit volume because the report's gross
 /// `commit_count` counts revert commits identically to original work. This
 /// regression-proves both halves of the additive fix: the new
@@ -674,7 +674,7 @@ fn weekly_csv_includes_quality_columns() {
 
 #[test]
 fn json_report_exposes_weekly_quality_fields() {
-    // Why: the Duetto warehouse ingests the JSON report; the new quality
+    // Why: a downstream warehouse ingests the JSON report; the new quality
     // fields must round-trip through the full `ReportData` serialization,
     // not just the dedicated CSV.
     let db = seed_quality_db();

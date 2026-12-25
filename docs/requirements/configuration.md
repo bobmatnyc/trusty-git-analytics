@@ -611,11 +611,11 @@ classification:
   rules_files: [./rules.yaml]
   repo_categories:
     mcp-services: internal_tooling
-    duetto-dashboard: internal_tooling
+    acme-dashboard: internal_tooling
     cs-system-audit: internal_tooling
-    duetto-pa-agents: internal_tooling
+    acme-pa-agents: internal_tooling
     hr-skills: internal_tooling
-    duetto-playwright-e2e: qa
+    acme-playwright-e2e: qa
 ```
 
 - **A hard override** (`repo_map.mode: override`, the default). A mapped
@@ -1057,7 +1057,7 @@ query only Linear sources for them. Precedence, first match wins:
 linear:
   api_key: "${LINEAR_API_KEY}"
   workspace: pace          # #272: refuse any other Linear workspace
-  repos: [pacerevenue]     # #272: pacerevenue repos resolve keys in Linear only
+  repos: [globex]     # #272: globex repos resolve keys in Linear only
 ```
 
 ### `notion` — NotionConfig (added issue #252)

@@ -43,6 +43,10 @@ name = "trusty-audit"
 # downloads and shells out to the `tga` binary by pinned version, whose CLI
 # surface is unchanged. No public API change.
 version = "0.15.3"
+# #345: never `cargo publish` this crate. It is the auditor client, shipped to
+# recipients in the `distribute` zip and consumed in-workspace by
+# `trusty-audit-ui`; nothing on crates.io should depend on it.
+publish = false
 description = "Auditor client — installs its pinned audit tooling and drives an audit engagement on the recipient's own codebases."
 readme = "README.md"
 homepage = "https://trustytools.dev"
@@ -82,7 +86,7 @@ anyhow = { workspace = true }
 # offers no calendar or timezone at all.
 chrono = { workspace = true }
 # #5825: expanding the `~` in the inbound package's default output directory
-# (`~/duetto/audit`) without shelling out. The workspace's existing home-dir
+# (`~/trusty-audit`, #345) without shelling out. The workspace's existing home-dir
 # resolver — `trusty-common` reaches for the same crate in six places — so this
 # is the shared answer rather than a second one.
 dirs = { workspace = true }

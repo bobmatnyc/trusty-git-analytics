@@ -72,7 +72,7 @@ pub(super) const EXTERNAL_SOURCE_CONCURRENCY: usize = 8;
 
 /// Emit an `info!` progress line every this many resolved unique messages.
 ///
-/// Why: in a non-TTY context (the Duetto cron ETL) the indicatif progress bar is
+/// Why: in a non-TTY context (a cron ETL) the indicatif progress bar is
 /// hidden, so an explicit periodic log line to stderr is what makes a slow source
 /// observable rather than a silent hang.
 /// What: the modulus cadence for the progress `info!` in [`resolve_external_signals`].

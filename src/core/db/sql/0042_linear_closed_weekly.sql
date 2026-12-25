@@ -1,6 +1,6 @@
 -- Migration v42: closed Linear issues per developer per ISO week (#272).
 --
--- Why: cto-reports reads FLYR ticket activity per engineer. It needs one row
+-- Why: cto-reports reads Linear ticket activity per engineer. It needs one row
 -- per developer, team and ISO week, keyed on tga's canonical developer
 -- (`authors.id`), not on Linear's user record.
 --

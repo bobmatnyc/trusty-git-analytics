@@ -198,6 +198,28 @@ fn classifier_table() {
     }
 }
 
+/// #341: a mid-transfer EOF on a large pack is transient; auth and not-found
+/// stay single-attempt even when the text also mentions EOF.
+#[test]
+fn eof_errors_are_retryable() {
+    for (error, want) in [
+        // The exact libgit2 form from the W51 weekly log.
+        ("unexpected EOF; class=Http (34)", true),
+        ("Unexpected eof while reading pack; class=Net (12)", true),
+        ("early EOF; class=Http (34)", true),
+        ("EARLY EOF; class=Ssh (23)", true),
+        ("unexpected EOF; class=Repository (6)", false),
+        ("authentication required; class=Http (34)", false),
+        (
+            "unexpected EOF: authentication failed; class=Http (34)",
+            false,
+        ),
+        ("repository not found; class=Http (34)", false),
+    ] {
+        assert_eq!(is_retryable_fetch_error(error), want, "{error}");
+    }
+}
+
 /// A loopback port with nothing listening.
 fn closed_loopback_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

@@ -339,7 +339,7 @@ pub struct CollectArgs {
     /// By default (since tga 2.6.0) a fetch failure for any repository is a
     /// hard error: tga collect exits non-zero and reports which repos could
     /// not be updated. This prevents silent stale-data analytics (e.g. the
-    /// duetto monolith mirror was 2.5 weeks behind before this was caught).
+    /// monolith mirror was 2.5 weeks behind before this was caught).
     ///
     /// Pass --allow-stale to revert to the old behaviour: fetch failures are
     /// printed in the summary but collection proceeds on whatever local refs
