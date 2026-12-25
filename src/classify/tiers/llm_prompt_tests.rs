@@ -132,7 +132,8 @@ async fn anthropic_server(category: &str) -> MockServer {
 }
 
 fn anthropic_llm(server: &MockServer) -> LlmClassifier {
-    LlmClassifier::build_anthropic("claude-sonnet-5", Some("sk-ant-test".to_string())).unwrap() // pragma: allowlist secret
+    LlmClassifier::build_anthropic("claude-sonnet-5", Some("sk-ant-test".to_string()))
+        .unwrap() // pragma: allowlist secret
         .with_endpoint(format!("{}/v1/messages", server.uri()))
 }
 
