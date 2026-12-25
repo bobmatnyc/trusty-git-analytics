@@ -44,7 +44,7 @@ fn a_configured_marker_raises_the_catch_rate() {
          \x20 - tool: synthetic-probe\n\
          \x20   mode: full_agentic\n\
          \x20   scope: trailer\n\
-         \x20   pattern: '(?i)Bob\\s+Matsuoka'\n",
+         \x20   pattern: '(?i)Placey\\s+McExample'\n",
     )
     .expect("writes the marker file");
     // #6405: this file is a one-test binary on purpose — the process has no
