@@ -203,11 +203,72 @@ fn clock_jitter() -> f64 {
 /// `tests::non_retryable_error_gets_one_attempt`,
 /// `tests::persistent_timeout_keeps_last_error`.
 pub fn fetch_with_retry(
-    mut attempt: impl FnMut() -> FetchOutcome,
+    attempt: impl FnMut() -> FetchOutcome,
     policy: RetryPolicy,
     budget: &mut RetryBudget,
     mut sleep: impl FnMut(Duration),
 ) -> (FetchOutcome, u32) {
+    let (outcome, attempts) = retry_transient(
+        attempt,
+        |outcome| match outcome {
+            FetchOutcome::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        },
+        policy,
+        budget,
+        |_| true,
+        |outcome, attempt, delay| {
+            if let FetchOutcome::Failed { remote, error } = outcome {
+                warn!(
+                    remote,
+                    error,
+                    attempt,
+                    ?delay,
+                    "transient fetch failure; retrying"
+                );
+            }
+            sleep(delay);
+        },
+    );
+    let outcome = match outcome {
+        FetchOutcome::Failed { remote, error } => FetchOutcome::Failed {
+            remote,
+            error: with_attempts(error, attempts),
+        },
+        other => other,
+    };
+    (outcome, attempts)
+}
+
+/// `error` with ` (after N attempts)` appended when more than one was made.
+pub(crate) fn with_attempts(error: String, attempts: u32) -> String {
+    if attempts > 1 {
+        format!("{error} (after {attempts} attempts)")
+    } else {
+        error
+    }
+}
+
+/// The retry loop behind [`fetch_with_retry`], for any outcome type.
+///
+/// Why (#351): `tga pr-commits` retries inside a wall-clock deadline and has
+/// its own outcome type; both callers share one loop, policy and classifier.
+/// What: `error_of` returns the error text of a failed outcome. `fits(d)` says
+/// whether an attempt could still start after waiting `d`: it is asked before
+/// each wait, so no useless wait starts, and again with zero after it, in case
+/// the wait overran. When it refuses, the last outcome is returned.
+/// `wait(outcome, attempt, delay)` logs the failure and sleeps. A transient
+/// failure left without a further retry counts as exhausted in `budget`.
+/// Test: `tests::retryable_failure_then_success`,
+/// `pr_commit_list_tests::attempts_and_waits_stay_inside_the_deadline`.
+pub(crate) fn retry_transient<T>(
+    mut attempt: impl FnMut() -> T,
+    error_of: impl Fn(&T) -> Option<&str>,
+    policy: RetryPolicy,
+    budget: &mut RetryBudget,
+    fits: impl Fn(Duration) -> bool,
+    mut wait: impl FnMut(&T, u32, Duration),
+) -> (T, u32) {
     let retries_on = !budget.is_tripped() && policy.max_attempts > 1;
     let max = if retries_on { policy.max_attempts } else { 1 };
     let mut attempts = 0u32;
@@ -215,36 +276,23 @@ pub fn fetch_with_retry(
     loop {
         attempts += 1;
         let outcome = attempt();
-        let retryable = matches!(&outcome, FetchOutcome::Failed { error, .. }
-            if is_retryable_fetch_error(error));
+        let retryable = error_of(&outcome).is_some_and(is_retryable_fetch_error);
         if retryable && attempts < max {
             let delay = policy
                 .delay(attempts, clock_jitter())
                 .max(last_delay)
                 .min(policy.max_delay());
-            last_delay = delay;
-            if let FetchOutcome::Failed { remote, error } = &outcome {
-                warn!(
-                    remote,
-                    error,
-                    attempt = attempts,
-                    ?delay,
-                    "transient fetch failure; retrying"
-                );
+            if fits(delay) {
+                last_delay = delay;
+                wait(&outcome, attempts, delay);
+                if fits(Duration::ZERO) {
+                    continue;
+                }
             }
-            sleep(delay);
-            continue;
         }
         if retries_on {
             budget.record(retryable);
         }
-        let outcome = match outcome {
-            FetchOutcome::Failed { remote, error } if attempts > 1 => FetchOutcome::Failed {
-                remote,
-                error: format!("{error} (after {attempts} attempts)"),
-            },
-            other => other,
-        };
         return (outcome, attempts);
     }
 }

@@ -20,12 +20,16 @@ use git2::{Oid, Repository, Signature, Time};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::pr_commit_list::{
-    compute_commit_list, run, CommitList, CommitListStatus, FetchCounts, PrRow, RepoTarget,
-    RunOptions, RunSummary, PR_COMMIT_LIST_CAP,
+    compute_commit_list, run, run_with, CommitList, CommitListStatus, FetchCounts, FetchIo,
+    GitFetchIo, PrRow, RepoTarget, RunOptions, RunSummary, PR_COMMIT_LIST_CAP,
 };
+use crate::collect::errors::Result as CollectResult;
+use crate::collect::git::fetch::BoundedFetch;
 use crate::core::db::Database;
 
 const SLUG: &str = "acme/widgets";
@@ -725,4 +729,240 @@ fn a_timed_out_fetch_keeps_a_stored_list() {
     assert_eq!(after, before, "the stored list survives a timed-out fetch");
     assert_eq!(summary.lists_kept, 1, "{summary:?}");
     assert_eq!(summary.fetch.timed_out, 1, "{summary:?}");
+}
+
+// ---- run(): fetch retries (#351) -------------------------------------------
+
+const EOF: &str = "unexpected EOF; class=Http (34)";
+const SOCKET_TIMEOUT: &str = "failed to connect to host: Operation timed out; class=Net (12)";
+const LIMIT: Duration = Duration::from_secs(120);
+
+/// One scripted attempt.
+enum Step {
+    /// Take this many seconds, then fail with this text.
+    Fail(u64, &'static str),
+    /// Use up all the time the attempt was given, then time out with this text.
+    UseAll(&'static str),
+    /// Do the real fetch.
+    Real,
+}
+
+/// A [`FetchIo`] with scripted attempts and a clock that only the script and
+/// the recorded sleeps advance.
+struct ScriptedIo {
+    script: RefCell<VecDeque<Step>>,
+    base: Instant,
+    elapsed: Cell<Duration>,
+    /// Added to every sleep, as a late wake-up would.
+    oversleep: Duration,
+    /// The time each attempt was given.
+    given: RefCell<Vec<Duration>>,
+    sleeps: RefCell<Vec<Duration>>,
+}
+
+impl ScriptedIo {
+    fn new(script: impl IntoIterator<Item = Step>) -> Self {
+        Self {
+            script: RefCell::new(script.into_iter().collect()),
+            base: Instant::now(),
+            elapsed: Cell::new(Duration::ZERO),
+            oversleep: Duration::ZERO,
+            given: RefCell::new(Vec::new()),
+            sleeps: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn advance(&self, by: Duration) {
+        self.elapsed.set(self.elapsed.get() + by);
+    }
+
+    fn attempts(&self) -> usize {
+        self.given.borrow().len()
+    }
+}
+
+impl FetchIo for ScriptedIo {
+    fn attempt(
+        &self,
+        repo: &Repository,
+        target: &RepoTarget,
+        opts: &RunOptions,
+        left: Duration,
+    ) -> CollectResult<BoundedFetch> {
+        self.given.borrow_mut().push(left);
+        let step = self.script.borrow_mut().pop_front();
+        match step.expect("an attempt the script does not allow") {
+            Step::Fail(secs, error) => {
+                self.advance(Duration::from_secs(secs));
+                Ok(BoundedFetch::Failed {
+                    error: error.to_string(),
+                })
+            }
+            Step::UseAll(error) => {
+                self.advance(left);
+                Ok(BoundedFetch::TimedOut {
+                    error: error.to_string(),
+                })
+            }
+            Step::Real => GitFetchIo.attempt(repo, target, opts, left),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.base + self.elapsed.get()
+    }
+
+    fn sleep(&self, delay: Duration) {
+        self.sleeps.borrow_mut().push(delay);
+        self.advance(delay + self.oversleep);
+    }
+}
+
+/// Run one repository over `io` whose pull ref is missing locally and whose row
+/// holds a `complete` list. Asserts the list survived; returns the summary.
+fn run_failing_fetch(io: &ScriptedIo) -> RunSummary {
+    let fx = Fixture::new();
+    fx.repo
+        .find_reference("refs/pull/1/head")
+        .expect("ref")
+        .delete()
+        .expect("delete ref");
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 1, Some(fx.s1));
+    set_prior(conn, id);
+    let summary = run_with(
+        conn,
+        &[target("widgets", fx.path(), SLUG)],
+        &RunOptions::default(),
+        io,
+    );
+    assert_eq!(read(conn, id), prior(&format!("[\"{}\"]", fx.s1)));
+    assert_eq!(summary.lists_kept, 1, "{summary:?}");
+    assert!(!summary.has_failures(), "{summary:?}");
+    summary
+}
+
+fn failed_count(n: usize) -> FetchCounts {
+    FetchCounts {
+        failed: n,
+        ..FetchCounts::default()
+    }
+}
+
+/// Why: #351 criterion 1 — one dropped transfer used to cost the repository
+/// its fetch. What: the first attempt fails with the EOF of the incident, the
+/// second really fetches from a local path; the list needs the fetched pull
+/// ref. Test: this test (fails with a single attempt).
+#[test]
+fn an_eof_then_a_success_stores_the_list() {
+    let fx = Fixture::new();
+    let clone_dir = TempDir::new().expect("tempdir");
+    let clone = Repository::init(clone_dir.path()).expect("init clone");
+    clone
+        .remote("origin", fx.path().to_str().expect("utf-8 path"))
+        .expect("remote");
+    crate::collect::git::fetch::fetch_remote(&clone, "origin", None).expect("branch fetch");
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.connection();
+    let id = insert_pr(conn, SLUG, 1, Some(fx.s1));
+
+    let io = ScriptedIo::new([Step::Fail(5, EOF), Step::Real]);
+    let summary = run_with(
+        conn,
+        &[target("widgets", clone_dir.path().to_path_buf(), SLUG)],
+        &RunOptions::default(),
+        &io,
+    );
+    let want = FetchCounts {
+        fetched: 1,
+        ..FetchCounts::default()
+    };
+    assert_eq!(summary.fetch, want, "{summary:?}");
+    let row = read(conn, id);
+    assert_eq!(row.2.as_deref(), Some("complete"));
+    assert_eq!(row.3, Some(2));
+    assert_eq!(io.attempts(), 2);
+}
+
+/// Why: #351 criterion 2 — an authentication error fails the same way every
+/// time. Test: this test.
+#[test]
+fn an_authentication_error_gets_one_attempt() {
+    let io = ScriptedIo::new([Step::Fail(
+        1,
+        "remote authentication required but no callback set; class=Http (34); code=Auth (-16)",
+    )]);
+    let summary = run_failing_fetch(&io);
+    assert_eq!(summary.fetch, failed_count(1));
+    assert_eq!(io.attempts(), 1);
+    assert!(io.sleeps.borrow().is_empty());
+}
+
+/// Why: #351 criterion 3 — the per-repository deadline bounds the attempts and
+/// the waits together. What: three EOFs of 5 s each; every attempt is given
+/// exactly what the earlier attempts and waits left.
+/// Test: this test (fails with a single attempt, or with a fresh deadline per
+/// attempt).
+#[test]
+fn attempts_and_waits_stay_inside_the_deadline() {
+    let io = ScriptedIo::new([Step::Fail(5, EOF), Step::Fail(5, EOF), Step::Fail(5, EOF)]);
+    let summary = run_failing_fetch(&io);
+    assert_eq!(summary.fetch, failed_count(1));
+    let sleeps = io.sleeps.borrow();
+    assert_eq!(sleeps.len(), 2);
+    let five = Duration::from_secs(5);
+    let second = LIMIT - five - sleeps[0];
+    let third = second - five - sleeps[1];
+    assert_eq!(*io.given.borrow(), [LIMIT, second, third]);
+    assert!(io.elapsed.get() <= LIMIT);
+}
+
+/// Why: #351 criterion 3 — a used-up deadline gets no retry, although the
+/// retryable patterns include "timed out", and no wait starts that an attempt
+/// could not follow. Test: this test (fails when the deadline check is gone).
+#[test]
+fn a_used_up_deadline_gets_no_retry() {
+    let timed_out = FetchCounts {
+        timed_out: 1,
+        ..FetchCounts::default()
+    };
+    // The first attempt uses the whole deadline.
+    let io = ScriptedIo::new([Step::UseAll(SOCKET_TIMEOUT)]);
+    assert_eq!(run_failing_fetch(&io).fetch, timed_out);
+    assert_eq!(io.attempts(), 1);
+    assert!(io.sleeps.borrow().is_empty());
+
+    // The second attempt uses what the first one and the wait left.
+    let io = ScriptedIo::new([Step::Fail(50, EOF), Step::UseAll(SOCKET_TIMEOUT)]);
+    assert_eq!(run_failing_fetch(&io).fetch, timed_out);
+    assert_eq!(io.attempts(), 2);
+    assert_eq!(io.sleeps.borrow().len(), 1);
+    assert_eq!(io.elapsed.get(), LIMIT);
+
+    // One second is left, less than the shortest wait (2 s).
+    let io = ScriptedIo::new([Step::Fail(119, EOF)]);
+    assert_eq!(run_failing_fetch(&io).fetch, failed_count(1));
+    assert_eq!(io.attempts(), 1);
+    assert!(io.sleeps.borrow().is_empty());
+
+    // The wait itself overruns the deadline.
+    let mut io = ScriptedIo::new([Step::Fail(5, EOF)]);
+    io.oversleep = LIMIT;
+    assert_eq!(run_failing_fetch(&io).fetch, failed_count(1));
+    assert_eq!(io.attempts(), 1);
+}
+
+/// Why: #351 — one budget per run, so a dead network does not add retries to
+/// every repository. What: 11 repositories that always fail; the first 10 use
+/// 3 attempts each, the last one attempt. Test: this test.
+#[test]
+fn one_retry_budget_covers_the_run() {
+    let fx = Fixture::new();
+    let db = Database::open_in_memory().expect("db");
+    let targets = vec![target("widgets", fx.path(), SLUG); 11];
+    let io = ScriptedIo::new((0..31).map(|_| Step::Fail(1, EOF)));
+    let summary = run_with(db.connection(), &targets, &RunOptions::default(), &io);
+    assert_eq!(summary.fetch, failed_count(11));
+    assert_eq!(io.attempts(), 31);
 }

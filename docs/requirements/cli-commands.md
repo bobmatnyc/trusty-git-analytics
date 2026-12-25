@@ -276,12 +276,20 @@ Each repository's fetch is bounded by `--fetch-timeout` (#335). The repository's
 timeout, clamped to `--fetch-timeout`: a larger `fetch_timeout_secs` cannot
 raise the `--fetch-timeout` deadline. Every libgit2 progress, credential and
 ref-update callback aborts the fetch once the limit has passed, so a fetch ends
-within about twice the limit even when data keeps trickling in. A fetch that
-times out or fails logs one warning naming the repository; the repository then
-uses its local refs, as with `--no-fetch`, and the run continues. The summary
-counts each opened repository's fetch as `fetched`, `timed out`, `failed` or
-`skipped` (`--no-fetch`, or no `origin`). A fetch timeout or failure alone does
-not make the command exit 1.
+within about twice the limit even when data keeps trickling in.
+
+A transient fetch failure (a dropped or refused connection, a connect or socket
+timeout, an unexpected EOF) is retried up to 2 times with the default backoff of
+`collect` (#351), and each retry is logged. The limit covers all attempts and
+the waits between them: a retry gets only the time that is left, and none starts
+once the limit is used up. After 10 consecutive repositories fail this way, the
+rest of the run uses single attempts.
+
+A fetch that still times out or fails logs one warning naming the repository;
+the repository then uses its local refs, as with `--no-fetch`, and the run
+continues. The summary counts each opened repository's fetch as `fetched`,
+`timed out`, `failed` or `skipped` (`--no-fetch`, or no `origin`). A fetch
+timeout or failure alone does not make the command exit 1.
 
 A repository that cannot be opened, and a PR whose computation or write fails,
 is logged as a warning and keeps its stored values; the other repositories and
