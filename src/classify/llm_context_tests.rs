@@ -259,7 +259,8 @@ async fn anthropic_prompt_carries_every_context_item() {
     let server = server("/v1/messages", anthropic_reply()).await;
     let llm = llm_section("source: anthropic-api\ncontext: [paths, pr_title, issue_type]\n");
     let prompts = prompts_for(llm, &server, |s| {
-        LlmClassifier::build_anthropic("claude-test", Some("sk-ant-test".to_string())).unwrap() // pragma: allowlist secret
+        LlmClassifier::build_anthropic("claude-test", Some("sk-ant-test".to_string()))
+            .unwrap() // pragma: allowlist secret
             .with_endpoint(format!("{}/v1/messages", s.uri()))
     })
     .await;

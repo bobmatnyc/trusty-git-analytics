@@ -238,7 +238,7 @@ pub(super) fn precision_rows<'a>(
                 key,
                 n,
                 correct,
-                precision: (n > 0).then(|| correct as f64 / n as f64),
+                precision: (n > 0).then_some(correct as f64 / n as f64),
                 ci_low: ci.map(|c| c.0),
                 ci_high: ci.map(|c| c.1),
                 excluded,
@@ -600,7 +600,7 @@ fn coverage_curve(rows: &[WeightedRow]) -> Vec<CoveragePoint> {
                 } else {
                     0.0
                 },
-                precision: (w_scored > 0.0).then(|| w_correct / w_scored),
+                precision: (w_scored > 0.0).then_some(w_correct / w_scored),
                 n,
             }
         })
