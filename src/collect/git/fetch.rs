@@ -130,6 +130,33 @@ pub fn fetch_refspecs(
     socket_timeout: Option<Duration>,
     deadline: Duration,
 ) -> Result<BoundedFetch> {
+    fetch_refspecs_attempt(
+        repo,
+        remote_name,
+        refspecs,
+        socket_timeout,
+        deadline,
+        deadline,
+    )
+}
+
+/// [`fetch_refspecs`] as one attempt of a retried fetch (#351).
+///
+/// What: `deadline` is the time left for this attempt; `limit` is the whole
+/// per-repository deadline, named in the error when the attempt runs out.
+/// Test: `tests::a_passed_deadline_aborts_the_fetch`.
+///
+/// # Errors
+///
+/// As [`fetch_refspecs`].
+pub(crate) fn fetch_refspecs_attempt(
+    repo: &Repository,
+    remote_name: &str,
+    refspecs: &[&str],
+    socket_timeout: Option<Duration>,
+    deadline: Duration,
+    limit: Duration,
+) -> Result<BoundedFetch> {
     // #335: a socket wait longer than the deadline would outlast it.
     let socket = socket_timeout.map_or(deadline, |t| t.min(deadline));
     let _timeout_guard = apply_fetch_timeout(Some(socket))?;
@@ -141,7 +168,7 @@ pub fn fetch_refspecs(
             RawFetch::Error { deadline_hit, .. } if deadline_hit => BoundedFetch::TimedOut {
                 error: format!(
                     "fetch exceeded the {}s per-repository deadline",
-                    deadline.as_secs_f64()
+                    limit.as_secs_f64()
                 ),
             },
             RawFetch::Error { error, .. } => {
@@ -493,7 +520,11 @@ fn apply_fetch_timeout(
         };
         let (connect_ms, io_ms) = match timeout {
             Some(d) => {
-                let ms = i32::try_from(d.as_millis()).unwrap_or(i32::MAX).max(1);
+                // #351: round up, so a socket timeout never fires before the
+                // deadline it was clamped to.
+                let ms = i32::try_from(d.as_nanos().div_ceil(1_000_000))
+                    .unwrap_or(i32::MAX)
+                    .max(1);
                 (ms, ms)
             }
             None => (connect_ms, io_ms),

@@ -37,14 +37,15 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use git2::{ErrorCode, Oid, Repository, Sort};
 use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
 use crate::collect::errors::Result;
-use crate::collect::git::fetch::{fetch_refspecs, BoundedFetch};
+use crate::collect::git::fetch::{fetch_refspecs_attempt, BoundedFetch};
+use crate::collect::git::retry::{retry_transient, with_attempts, RetryBudget, RetryPolicy};
 
 /// Most SHAs stored for one PR; a longer list is stored `capped`.
 pub const PR_COMMIT_LIST_CAP: usize = 2000;
@@ -323,7 +324,8 @@ pub struct RunOptions {
     pub remote: String,
     /// Most SHAs stored per PR.
     pub cap: usize,
-    /// #335: wall-clock bound on each repository's fetch.
+    /// #335: wall-clock bound on each repository's fetch, including every
+    /// retry and the waits between them (#351).
     pub fetch_deadline: Duration,
 }
 
@@ -426,8 +428,9 @@ impl RunSummary {
 /// Why: #329 — a weekly job needs the lists for a repo subset, and one bad
 /// repository or PR must not stop the rest.
 /// What: per target, opens the clone, fetches [`PULL_HEAD_REFSPEC`] when
-/// `opts.fetch`, bounded by `opts.fetch_deadline` (#335). A fetch that times
-/// out or fails is logged with one `warn!` naming the repository, and the
+/// `opts.fetch`, bounded by `opts.fetch_deadline` (#335). A transient failure
+/// is retried inside that deadline with the default [`RetryPolicy`] and one
+/// [`RetryBudget`] for the run (#351). A fetch that still times out or fails is logged with one `warn!` naming the repository, and the
 /// repository then uses its local refs, like a remote that does not exist.
 /// Each outcome is counted in `summary.fetch`. It then reads `is_shallow()`
 /// once, and computes and stores each PR. When no fetch ran successfully, a
@@ -439,13 +442,72 @@ impl RunSummary {
 /// Test: `pr_commit_list_tests::a_failed_repo_keeps_prior_values_and_others_run`,
 /// `pr_commit_list_tests::a_stalled_fetch_times_out_and_later_repos_run`,
 /// `pr_commit_list_tests::a_failed_fetch_falls_back_to_local_refs`,
+/// `pr_commit_list_tests::an_eof_then_a_success_stores_the_list`,
 /// `pr_commit_list_tests::a_failed_write_keeps_prior_values_and_others_run`,
 /// `pr_commit_list_tests::a_rerun_with_unchanged_refs_changes_no_rows`,
 /// `pr_commit_list_tests::without_a_fetch_head_missing_keeps_a_stored_list`.
 pub fn run(conn: &Connection, targets: &[RepoTarget], opts: &RunOptions) -> RunSummary {
+    run_with(conn, targets, opts, &GitFetchIo)
+}
+
+/// The fetch, clock and sleep [`run`] uses, so tests need no real waits (#351).
+pub(crate) trait FetchIo {
+    /// One pull-head fetch of `target`, bounded by `left`.
+    fn attempt(
+        &self,
+        repo: &Repository,
+        target: &RepoTarget,
+        opts: &RunOptions,
+        left: Duration,
+    ) -> Result<BoundedFetch>;
+    /// The current time.
+    fn now(&self) -> Instant;
+    /// Wait for `delay`.
+    fn sleep(&self, delay: Duration);
+}
+
+/// The real [`FetchIo`]: libgit2, the system clock and a blocking sleep.
+pub(crate) struct GitFetchIo;
+
+impl FetchIo for GitFetchIo {
+    fn attempt(
+        &self,
+        repo: &Repository,
+        target: &RepoTarget,
+        opts: &RunOptions,
+        left: Duration,
+    ) -> Result<BoundedFetch> {
+        fetch_refspecs_attempt(
+            repo,
+            &opts.remote,
+            &[PULL_HEAD_REFSPEC],
+            target.fetch_timeout,
+            left,
+            opts.fetch_deadline,
+        )
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+}
+
+/// [`run`] over an explicit [`FetchIo`].
+pub(crate) fn run_with(
+    conn: &Connection,
+    targets: &[RepoTarget],
+    opts: &RunOptions,
+    io: &impl FetchIo,
+) -> RunSummary {
     let mut summary = RunSummary::default();
+    // #351: one budget per run, shared by every repository.
+    let mut budget = RetryBudget::default();
     for target in targets {
-        match run_repo(conn, target, opts, &mut summary) {
+        match run_repo(conn, target, opts, io, &mut budget, &mut summary) {
             Ok(()) => summary.repos_processed += 1,
             Err(e) => {
                 warn!(repo = %target.name, error = %e, "pr-commits: repository skipped; stored values kept");
@@ -458,11 +520,64 @@ pub fn run(conn: &Connection, targets: &[RepoTarget], opts: &RunOptions) -> RunS
     summary
 }
 
+/// Fetch `target`'s pull heads, retrying a transient failure (#351).
+///
+/// Why: one `unexpected EOF` used to cost the repository its fetch, while the
+/// collect fetch retried the same error.
+/// What: [`retry_transient`] with the default policy. The first attempt gets
+/// the whole `opts.fetch_deadline`; each later one gets what the earlier
+/// attempts and waits left of it. A retry needs time left after its wait, so
+/// an attempt that used up the deadline is final whatever its error says.
+/// Test: `pr_commit_list_tests::attempts_and_waits_stay_inside_the_deadline`,
+/// `pr_commit_list_tests::an_authentication_error_gets_one_attempt`.
+fn fetch_pull_heads(
+    repo: &Repository,
+    target: &RepoTarget,
+    opts: &RunOptions,
+    io: &impl FetchIo,
+    budget: &mut RetryBudget,
+) -> Result<BoundedFetch> {
+    let started = io.now();
+    let left = || {
+        opts.fetch_deadline
+            .saturating_sub(io.now().saturating_duration_since(started))
+    };
+    let (outcome, attempts) = retry_transient(
+        || io.attempt(repo, target, opts, left()),
+        |outcome| match outcome {
+            Ok(BoundedFetch::TimedOut { error } | BoundedFetch::Failed { error }) => {
+                Some(error.as_str())
+            }
+            _ => None,
+        },
+        RetryPolicy::default(),
+        budget,
+        |delay| delay < left(),
+        |outcome, attempt, delay| {
+            if let Ok(BoundedFetch::TimedOut { error } | BoundedFetch::Failed { error }) = outcome {
+                warn!(repo = %target.name, %error, attempt, ?delay, "pr-commits: transient fetch failure; retrying");
+            }
+            io.sleep(delay);
+        },
+    );
+    Ok(match outcome? {
+        BoundedFetch::TimedOut { error } => BoundedFetch::TimedOut {
+            error: with_attempts(error, attempts),
+        },
+        BoundedFetch::Failed { error } => BoundedFetch::Failed {
+            error: with_attempts(error, attempts),
+        },
+        other => other,
+    })
+}
+
 /// [`run`] for one repository. An `Err` means no row of it was written.
 fn run_repo(
     conn: &Connection,
     target: &RepoTarget,
     opts: &RunOptions,
+    io: &impl FetchIo,
+    budget: &mut RetryBudget,
     summary: &mut RunSummary,
 ) -> Result<()> {
     let repo = Repository::open(&target.path)?;
@@ -471,13 +586,7 @@ fn run_repo(
     if opts.fetch {
         // #335: bounded by the deadline; a timeout or failure falls back to
         // local refs with one warning naming the repository.
-        match fetch_refspecs(
-            &repo,
-            &opts.remote,
-            &[PULL_HEAD_REFSPEC],
-            target.fetch_timeout,
-            opts.fetch_deadline,
-        )? {
+        match fetch_pull_heads(&repo, target, opts, io, budget)? {
             BoundedFetch::Fetched => {
                 fetched = true;
                 summary.fetch.fetched += 1;
