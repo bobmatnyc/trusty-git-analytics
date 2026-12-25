@@ -1,0 +1,2 @@
+Fixed
+- `tga pr-commits` retries a transient pull-head fetch failure, such as `unexpected EOF`, with the same default policy as `collect` (up to 2 retries, one retry budget per run). `--fetch-timeout` covers all attempts and waits together: a retry gets only the time that is left, and a fetch that uses up the limit is not retried. When the retries fail, the repository uses its local refs and keeps its stored lists, as before (Refs #351).

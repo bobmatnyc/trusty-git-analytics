@@ -135,7 +135,8 @@ async fn oversized_message_fits_the_budget_on_openai_compat() {
 #[tokio::test]
 async fn oversized_message_keeps_the_context_block_on_anthropic() {
     let server = server("/v1/messages", anthropic_reply()).await;
-    let llm = LlmClassifier::build_anthropic("claude-test", Some("sk-ant-test".to_string())).unwrap() // pragma: allowlist secret
+    let llm = LlmClassifier::build_anthropic("claude-test", Some("sk-ant-test".to_string()))
+        .unwrap() // pragma: allowlist secret
         .with_endpoint(format!("{}/v1/messages", server.uri()));
     let paths = vec!["src/ledger/retry.rs".to_string(), "docs/a.md".to_string()];
     let ctx = CommitContext::new(&paths, 30, 2048, Some("Retry ledger writes"), Some("Bug"));
@@ -189,7 +190,8 @@ async fn claude_sources_send_150_kb_whole_and_openai_compat_cuts_it() {
     let expected = format!("{PREFIX}{message}");
 
     let anthropic = server("/v1/messages", anthropic_reply()).await;
-    let llm = LlmClassifier::build_anthropic("claude-test", Some("sk-ant-test".to_string())).unwrap() // pragma: allowlist secret
+    let llm = LlmClassifier::build_anthropic("claude-test", Some("sk-ant-test".to_string()))
+        .unwrap() // pragma: allowlist secret
         .with_endpoint(format!("{}/v1/messages", anthropic.uri()));
     llm.classify_detailed(&message).await;
     assert_eq!(sent(&anthropic).await.1, expected, "anthropic-api");

@@ -60,7 +60,7 @@ pub const ATTACHMENTS_PER_ISSUE: usize = 25;
 /// `description` and `previousIdentifiers` and the projection that fills
 /// `tags` and `project` and keys rows by `stable_id`. Version 2 (#272) adds
 /// `attachments`; the bump costs one full re-read of every stored team
-/// (about 597 issue-page calls for the FLYR workspace).
+/// (about 600 issue-page calls for a large workspace).
 /// Test: `issue_fields_version_tracks_the_field_set`,
 /// `commands::linear::sync_tests::older_field_set_refetches_full_history_once`.
 // #272: 2 adds `attachments`.

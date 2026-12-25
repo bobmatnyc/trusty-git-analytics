@@ -227,7 +227,7 @@ pub enum Verb {
     ///
     /// Refuses rather than overwriting a package that is already there.
     Distribute {
-        /// Directory to write the package into (default: ~/duetto/audit).
+        /// Directory to write the package into (default: ~/trusty-audit).
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
 
@@ -1393,7 +1393,7 @@ mod cli_tests {
     #[test]
     fn rendering_an_install_package_names_the_key_source() {
         let package = |key_from_environment: bool| InstallPackage {
-            path: PathBuf::from("/home/auditor/duetto/audit/trusty-audit-install.zip"),
+            path: PathBuf::from("/home/auditor/trusty-audit/trusty-audit-install.zip"),
             files: vec![PackagedFile {
                 entry: "taudit".to_owned(),
                 source: None,

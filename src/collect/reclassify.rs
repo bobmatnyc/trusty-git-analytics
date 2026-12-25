@@ -263,7 +263,7 @@ mod tests {
     /// Why: the reported failure — a commit carrying a literal AI trailer,
     /// ingested before the detector learned to read it, stays at
     /// `is_ai_assisted = 0` forever because nothing re-runs detection over
-    /// stored rows (duettoresearch/cto-reports#140).
+    /// stored rows (a downstream warehouse report).
     /// What: stores that exact row at generation 0 and asserts the pass
     /// repairs every verdict column and stamps the current generation.
     /// Test: this test itself.

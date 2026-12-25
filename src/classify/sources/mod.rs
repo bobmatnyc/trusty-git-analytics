@@ -592,7 +592,7 @@ field_mappings:
     fn jira_source_config_email_env_deserializes() {
         let yaml = r#"
 type: jira
-base_url: "https://duettoresearch.atlassian.net"
+base_url: "https://example.atlassian.net"
 token_env: JIRA_API_TOKEN
 email_env: JIRA_EMAIL
 project_keys: ["DUE"]

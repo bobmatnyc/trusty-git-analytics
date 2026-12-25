@@ -14,11 +14,11 @@ fn config() -> Config {
         r#"
 repositories:
   - path: /src/rates
-    github_repo: pacerevenue/rates
-  - path: /src/duetto
-    name: duetto
+    github_repo: globex/rates
+  - path: /src/monolith
+    name: monolith
 linear:
-  repos: [pacerevenue]
+  repos: [globex]
 "#,
     )
     .expect("yaml")
@@ -62,47 +62,26 @@ pub(crate) fn seeded() -> Database {
     let bob = insert_author(c, "Bob Smith", "bob@example.com", "[]");
     let cy = insert_author(c, "Cy Young", "cy@example.com", "[]");
     // Ada: 2 PRs by login, one linked by attachment and title.
-    insert_pr(
-        c,
-        "pacerevenue/rates",
-        1,
-        "ada-gh",
-        "2026-03-02T00:00:00Z",
-        "[]",
-    );
-    insert_pr(
-        c,
-        "pacerevenue/rates",
-        2,
-        "ada-gh",
-        "2026-03-04T00:00:00Z",
-        "[]",
-    );
-    link(c, "pacerevenue/rates", 1, "PLA-1", "attachment");
-    link(c, "pacerevenue/rates", 1, "PLA-1", "title");
+    insert_pr(c, "globex/rates", 1, "ada-gh", "2026-03-02T00:00:00Z", "[]");
+    insert_pr(c, "globex/rates", 2, "ada-gh", "2026-03-04T00:00:00Z", "[]");
+    link(c, "globex/rates", 1, "PLA-1", "attachment");
+    link(c, "globex/rates", 1, "PLA-1", "title");
     // Bob: credited through his commit, linked by branch.
     commit(c, "s1", "rates", bob);
     insert_pr(
         c,
-        "pacerevenue/rates",
+        "globex/rates",
         3,
         "bobgh",
         "2026-03-05T00:00:00Z",
         r#"["s1"]"#,
     );
-    link(c, "pacerevenue/rates", 3, "PLA-2", "branch");
+    link(c, "globex/rates", 3, "PLA-2", "branch");
     // Out of the window, and in an unbound repo: not counted.
+    insert_pr(c, "globex/rates", 4, "ada-gh", "2025-12-01T00:00:00Z", "[]");
     insert_pr(
         c,
-        "pacerevenue/rates",
-        4,
-        "ada-gh",
-        "2025-12-01T00:00:00Z",
-        "[]",
-    );
-    insert_pr(
-        c,
-        "duettoresearch/duetto",
+        "acme-org/monolith",
         5,
         "ada-gh",
         "2026-03-02T00:00:00Z",
@@ -183,12 +162,9 @@ fn match_report_counts_on_a_fixture() {
 #[test]
 fn pr_repository_binding_follows_linear_repos() {
     let cfg = config();
-    assert!(pr_repository_bound(&cfg, "PaceRevenue/rates"));
-    assert!(!pr_repository_bound(&cfg, "duettoresearch/duetto"));
-    assert!(!pr_repository_bound(
-        &Config::default(),
-        "pacerevenue/rates"
-    ));
+    assert!(pr_repository_bound(&cfg, "Globex/rates"));
+    assert!(!pr_repository_bound(&cfg, "acme-org/monolith"));
+    assert!(!pr_repository_bound(&Config::default(), "globex/rates"));
 }
 
 /// #280: an unmatched assignee with no display name renders as
@@ -261,7 +237,7 @@ fn match_report_never_prints_an_email_shaped_name() {
     commit(c, "s9", "rates", author);
     insert_pr(
         c,
-        "pacerevenue/rates",
+        "globex/rates",
         9,
         "Ghost <ghost@example.net>",
         "2026-03-02T00:00:00Z",

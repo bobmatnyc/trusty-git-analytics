@@ -169,34 +169,34 @@ fn unknown_author_passthrough() {
 fn multiple_emails_same_person() {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     map.insert(
-        "Pedro Silva".to_string(),
+        "Testy McTestface".to_string(),
         vec![
-            "pedro.silva@researchco.example".into(),
-            "100000001+pedrosilvaextern@users.noreply.github.com".into(),
-            "pedro@personal.dev".into(),
+            "testy.mctestface@researchco.example".into(),
+            "100000001+testymctestfaceextern@users.noreply.github.com".into(),
+            "testy@personal.dev".into(),
         ],
     );
     let r = IdentityResolver::from_alias_map(&map);
 
-    let (n1, e1) = r.resolve("Pedro Silva", "pedro.silva@researchco.example");
+    let (n1, e1) = r.resolve("Testy McTestface", "testy.mctestface@researchco.example");
     let (n2, e2) = r.resolve(
-        "pedrosilvaextern",
-        "100000001+pedrosilvaextern@users.noreply.github.com",
+        "testymctestfaceextern",
+        "100000001+testymctestfaceextern@users.noreply.github.com",
     );
-    let (n3, e3) = r.resolve("P. Silva", "pedro@personal.dev");
+    let (n3, e3) = r.resolve("T. McTestface", "testy@personal.dev");
 
-    assert_eq!(n1, "Pedro Silva");
-    assert_eq!(n2, "Pedro Silva");
-    assert_eq!(n3, "Pedro Silva");
+    assert_eq!(n1, "Testy McTestface");
+    assert_eq!(n2, "Testy McTestface");
+    assert_eq!(n3, "Testy McTestface");
     // Canonical email is the first email-looking alias for each.
-    assert_eq!(e1, "pedro.silva@researchco.example");
-    assert_eq!(e2, "pedro.silva@researchco.example");
-    assert_eq!(e3, "pedro.silva@researchco.example");
+    assert_eq!(e1, "testy.mctestface@researchco.example");
+    assert_eq!(e2, "testy.mctestface@researchco.example");
+    assert_eq!(e3, "testy.mctestface@researchco.example");
 }
 
 /// Verify resolution end-to-end through `Config::load` + external
 /// `aliases_file`, mirroring the shape of the deployed
-/// `configs/duetto-contractors.yaml` setup. This guards against
+/// `configs/acme-contractors.yaml` setup. This guards against
 /// regressions in YAML schema, path resolution, or resolver wiring.
 ///
 /// The fixture is materialized into a `tempfile::TempDir` so the test is
@@ -207,7 +207,7 @@ fn multiple_emails_same_person() {
 /// remainder is coarser than a nanosecond, so the name is not actually
 /// unique. `TempDir` also cleans up on panic, which the manual path did not.
 #[test]
-fn duetto_contractors_config_resolves() {
+fn acme_contractors_config_resolves() {
     let tmpdir = tempfile::TempDir::new().expect("create tmp");
     let tmp = tmpdir.path();
 
@@ -216,20 +216,20 @@ fn duetto_contractors_config_resolves() {
     // fuzzy match on email-local-part, non-email handle alias).
     let aliases_yaml = r#"
 developers:
-  - name: "Pedro Silva"
-    primary_email: "pedro.silva@researchco.example"
+  - name: "Testy McTestface"
+    primary_email: "testy.mctestface@researchco.example"
     aliases:
-      - "100000001+pedrosilvaextern@users.noreply.github.com"
-  - name: "Rohan Mehta"
-    primary_email: "rohan.mehta@researchco.example"
+      - "100000001+testymctestfaceextern@users.noreply.github.com"
+  - name: "Sample McExampleson"
+    primary_email: "sample.mcexampleson@researchco.example"
     aliases:
-      - "Rohan.Mehta-c@researchco.example"
-      - "rohan-extern"
-  - name: "Kiran Anand Kumar Nayak"
-    primary_email: "kiran.nayak@researchco.example"
+      - "Sample.McExampleson-c@researchco.example"
+      - "sample-extern"
+  - name: "Mocky Fake Stub Fakerson"
+    primary_email: "mocky.fakerson@researchco.example"
     aliases:
-      - "kirannayak-extern"
-      - "100000002+kirannayak-extern@users.noreply.github.com"
+      - "mockyfakerson-extern"
+      - "100000002+mockyfakerson-extern@users.noreply.github.com"
 "#;
     let aliases_path = tmp.join("aliases.yaml");
     std::fs::write(&aliases_path, aliases_yaml).expect("write aliases");
@@ -238,24 +238,23 @@ developers:
         "version: \"1.0\"\naliases_file: \"{}\"\n",
         aliases_path.to_string_lossy()
     );
-    let config_path = tmp.join("duetto-contractors.yaml");
+    let config_path = tmp.join("acme-contractors.yaml");
     std::fs::write(&config_path, config_yaml).expect("write config");
 
-    let cfg =
-        crate::core::config::Config::load(&config_path).expect("load duetto-contractors yaml");
+    let cfg = crate::core::config::Config::load(&config_path).expect("load acme-contractors yaml");
     let r = IdentityResolver::from_config(&cfg);
 
     // Known mapping from the YAML (canonical email match).
-    let (n, _) = r.resolve("whoever", "pedro.silva@researchco.example");
-    assert_eq!(n, "Pedro Silva");
+    let (n, _) = r.resolve("whoever", "testy.mctestface@researchco.example");
+    assert_eq!(n, "Testy McTestface");
 
     // Case-insensitive variant of an explicitly listed alias.
-    let (n, _) = r.resolve("whoever", "Rohan.Mehta-c@researchco.example");
-    assert_eq!(n, "Rohan Mehta");
+    let (n, _) = r.resolve("whoever", "Sample.McExampleson-c@researchco.example");
+    assert_eq!(n, "Sample McExampleson");
 
     // Non-email login handle alias.
-    let (n, _) = r.resolve("kirannayak-extern", "noise@nowhere.test");
-    assert_eq!(n, "Kiran Anand Kumar Nayak");
+    let (n, _) = r.resolve("mockyfakerson-extern", "noise@nowhere.test");
+    assert_eq!(n, "Mocky Fake Stub Fakerson");
 }
 
 #[test]
@@ -472,7 +471,7 @@ fn canonical_domain_absent_falls_back_to_first_seen_email() {
 fn email_domain_basic() {
     // Why: regression guard for the helper backing the Tier-3 domain gate
     // (#2253).
-    assert_eq!(email_domain("ops+snyk@Duetto.COM"), "duetto.com");
+    assert_eq!(email_domain("ops+snyk@Example.COM"), "example.com");
     assert_eq!(email_domain("no-at-symbol"), "");
     // Only the last `@` delimits the domain.
     assert_eq!(email_domain("weird@name@example.org"), "example.org");
@@ -482,8 +481,8 @@ fn email_domain_basic() {
 /// NOT collapse into one identity via the Tier-3 fuzzy pass.
 ///
 /// Before the fix, Tier 3 scored Jaro-Winkler on the FULL email string, so
-/// `jaro_winkler("ops+snyk@duettoresearch.com", "jenkins@duettoresearch.com")`
-/// = 0.857 ≥ 0.85 (the shared 18-char domain suffix alone cleared the bar),
+/// `jaro_winkler("ops+snyk@analytics-research.example.com", "jenkins@analytics-research.example.com")`
+/// = 0.853 ≥ 0.85 (the shared 30-char domain suffix alone cleared the bar),
 /// misattributing every Snyk-bot commit to "Jenkins CI". Comparing
 /// local-parts under a domain-equality gate keeps them distinct.
 #[test]
@@ -491,7 +490,7 @@ fn tier3_does_not_merge_bots_sharing_domain_suffix() {
     let team = TeamConfig {
         members: vec![TeamMember {
             name: "Jenkins CI".into(),
-            email: "jenkins@duettoresearch.com".into(),
+            email: "jenkins@analytics-research.example.com".into(),
             aliases: vec![],
         }],
         aliases: HashMap::new(),
@@ -502,19 +501,21 @@ fn tier3_does_not_merge_bots_sharing_domain_suffix() {
     // Sanity: the pre-fix root cause really did clear the threshold on the
     // full-string comparison, so this test is guarding a real regression.
     assert!(
-        jaro_winkler("ops+snyk@duettoresearch.com", "jenkins@duettoresearch.com")
-            >= DEFAULT_SIMILARITY_THRESHOLD,
+        jaro_winkler(
+            "ops+snyk@analytics-research.example.com",
+            "jenkins@analytics-research.example.com"
+        ) >= DEFAULT_SIMILARITY_THRESHOLD,
         "precondition: full-string similarity should exceed the threshold"
     );
 
-    let (name, email) = r.resolve("Snyk Bot", "ops+snyk@duettoresearch.com");
+    let (name, email) = r.resolve("Snyk Bot", "ops+snyk@analytics-research.example.com");
     assert_ne!(
         name, "Jenkins CI",
         "Snyk bot must not be misattributed to Jenkins CI (#2253)"
     );
     // The unrelated bot falls through unchanged.
     assert_eq!(name, "Snyk Bot");
-    assert_eq!(email, "ops+snyk@duettoresearch.com");
+    assert_eq!(email, "ops+snyk@analytics-research.example.com");
 }
 
 /// The #2253 fix must not over-tighten: a genuine same-person match — same
@@ -566,15 +567,15 @@ developers:
   - name: "Joshua McFarland"
     primary_email: "joshua.mcfarland@researchco.example"
     aliases: []
-  - name: "Rohan Mehta"
-    primary_email: "rohan.mehta@researchco.example"
+  - name: "Sample McExampleson"
+    primary_email: "sample.mcexampleson@researchco.example"
     aliases:
-      - "Rohan.Mehta-c@researchco.example"
-      - "rohan-extern"
-  - name: "Pedro Silva"
-    primary_email: "pedro.silva@researchco.example"
+      - "Sample.McExampleson-c@researchco.example"
+      - "sample-extern"
+  - name: "Testy McTestface"
+    primary_email: "testy.mctestface@researchco.example"
     aliases:
-      - "100000001+pedrosilvaextern@users.noreply.github.com"
+      - "100000001+testymctestfaceextern@users.noreply.github.com"
 "#;
 
 /// The `(author_name, author_email)` pairs, modelled on the `tga.db` rows that
@@ -654,8 +655,8 @@ fn assert_roster_loaded(r: &IdentityResolver) {
          pass-through result proves nothing"
     );
     assert_eq!(
-        r.resolve("rohan-extern", "noise@nowhere.test").0,
-        "Rohan Mehta",
+        r.resolve("sample-extern", "noise@nowhere.test").0,
+        "Sample McExampleson",
         "non-vacuity: declared login-handle aliases must be present"
     );
 }
@@ -721,22 +722,22 @@ fn aliases_file_gate_preserves_tier12_declared_resolutions() {
     let (r, _tmp) = resolver_from_aliases_file("");
 
     // Declared secondary email (the `-c` contractor variant) → canonical pair.
-    let (n, e) = r.resolve("whoever", "Rohan.Mehta-c@researchco.example");
-    assert_eq!(n, "Rohan Mehta");
-    assert_eq!(e, "rohan.mehta@researchco.example");
+    let (n, e) = r.resolve("whoever", "Sample.McExampleson-c@researchco.example");
+    assert_eq!(n, "Sample McExampleson");
+    assert_eq!(e, "sample.mcexampleson@researchco.example");
 
     // Declared non-email login handle.
-    let (n, e) = r.resolve("rohan-extern", "noise@nowhere.test");
-    assert_eq!(n, "Rohan Mehta");
-    assert_eq!(e, "rohan.mehta@researchco.example");
+    let (n, e) = r.resolve("sample-extern", "noise@nowhere.test");
+    assert_eq!(n, "Sample McExampleson");
+    assert_eq!(e, "sample.mcexampleson@researchco.example");
 
     // Declared GitHub noreply alias.
     let (n, e) = r.resolve(
-        "pedrosilvaextern",
-        "100000001+pedrosilvaextern@users.noreply.github.com",
+        "testymctestfaceextern",
+        "100000001+testymctestfaceextern@users.noreply.github.com",
     );
-    assert_eq!(n, "Pedro Silva");
-    assert_eq!(e, "pedro.silva@researchco.example");
+    assert_eq!(n, "Testy McTestface");
+    assert_eq!(e, "testy.mctestface@researchco.example");
 
     // Canonical email, case-folded.
     let (n, e) = r.resolve("whoever", "CRISANDRA.FONSECA@RESEARCHCO.EXAMPLE");
@@ -940,7 +941,7 @@ fn issue_2253_domain_gate_intact_when_fuzzy_enabled() {
         members: vec![
             TeamMember {
                 name: "Jenkins CI".into(),
-                email: "jenkins@duettoresearch.com".into(),
+                email: "jenkins@analytics-research.example.com".into(),
                 aliases: vec![],
             },
             TeamMember {
@@ -957,13 +958,15 @@ fn issue_2253_domain_gate_intact_when_fuzzy_enabled() {
 
     // Shared domain suffix alone must NOT merge two unrelated bots (#2253).
     assert!(
-        jaro_winkler("ops+snyk@duettoresearch.com", "jenkins@duettoresearch.com")
-            >= DEFAULT_SIMILARITY_THRESHOLD,
+        jaro_winkler(
+            "ops+snyk@analytics-research.example.com",
+            "jenkins@analytics-research.example.com"
+        ) >= DEFAULT_SIMILARITY_THRESHOLD,
         "precondition: full-string similarity clears the threshold"
     );
-    let (n, e) = r.resolve("Snyk Bot", "ops+snyk@duettoresearch.com");
+    let (n, e) = r.resolve("Snyk Bot", "ops+snyk@analytics-research.example.com");
     assert_eq!(n, "Snyk Bot");
-    assert_eq!(e, "ops+snyk@duettoresearch.com");
+    assert_eq!(e, "ops+snyk@analytics-research.example.com");
 
     // ...while a genuine same-domain, near-identical local-part still matches.
     let (n, e) = r.resolve("acoopr", "alice.coopr@acme.com");

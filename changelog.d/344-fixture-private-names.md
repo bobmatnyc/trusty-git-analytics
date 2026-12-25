@@ -1,0 +1,2 @@
+Changed
+- Test data only: the recorded history fixture `tests/fixtures/trusty-tools-history.jsonl` no longer carries private organisation, project, host, account or personal names; each distinct original has one invented placeholder. Row count, order and keys are unchanged. One ticket id in `tests/fixtures/classify_golden.tsv` and the probe pattern in `tests/agentic_detection_corpus_configured.rs` follow their placeholders; every classification verdict and runtime behaviour stay the same (Refs #344).

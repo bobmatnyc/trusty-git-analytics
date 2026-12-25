@@ -137,12 +137,14 @@ impl RetryBudget {
 /// every attempt, so retrying them only delays the refusal.
 /// What: reads git2's `Display` form (`<message>; class=<Class> (<n>); …`).
 /// Retryable when the class is `Net`, `Http`, `Ssh` or `Os`, the message names
-/// a connect timeout, a time-out, a refused or reset connection, or a failed
-/// connect, and the message names none of the permanent markers. `Os` is in
+/// a connect timeout, a time-out, a refused or reset connection, a failed
+/// connect, or an unexpected/early EOF (#341), and the message names none of
+/// the permanent markers. `Os` is in
 /// the list because libgit2's socket stream reports a TCP connect failure as
 /// `failed to connect to <host>: <strerror>; class=Os (2)` — every failure in
 /// the #262 incident log has that shape.
-/// Test: `tests::classifier_table`, `tests::real_connection_refused_is_retried_to_exhaustion`.
+/// Test: `tests::classifier_table`, `tests::eof_errors_are_retryable`,
+/// `tests::real_connection_refused_is_retried_to_exhaustion`.
 pub fn is_retryable_fetch_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     let class_ok = ["class=net ", "class=http ", "class=ssh ", "class=os "]
@@ -164,12 +166,15 @@ pub fn is_retryable_fetch_error(error: &str) -> bool {
     if PERMANENT.iter().any(|p| lower.contains(p)) {
         return false;
     }
-    const TRANSIENT: [&str; 5] = [
+    const TRANSIENT: [&str; 7] = [
         "connect timeout",
         "timed out",
         "connection refused",
         "connection reset",
         "failed to connect",
+        // #341: a large pack can drop mid-transfer (`unexpected EOF; class=Http (34)`).
+        "unexpected eof",
+        "early eof",
     ];
     TRANSIENT.iter().any(|t| lower.contains(t))
 }
@@ -198,11 +203,72 @@ fn clock_jitter() -> f64 {
 /// `tests::non_retryable_error_gets_one_attempt`,
 /// `tests::persistent_timeout_keeps_last_error`.
 pub fn fetch_with_retry(
-    mut attempt: impl FnMut() -> FetchOutcome,
+    attempt: impl FnMut() -> FetchOutcome,
     policy: RetryPolicy,
     budget: &mut RetryBudget,
     mut sleep: impl FnMut(Duration),
 ) -> (FetchOutcome, u32) {
+    let (outcome, attempts) = retry_transient(
+        attempt,
+        |outcome| match outcome {
+            FetchOutcome::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        },
+        policy,
+        budget,
+        |_| true,
+        |outcome, attempt, delay| {
+            if let FetchOutcome::Failed { remote, error } = outcome {
+                warn!(
+                    remote,
+                    error,
+                    attempt,
+                    ?delay,
+                    "transient fetch failure; retrying"
+                );
+            }
+            sleep(delay);
+        },
+    );
+    let outcome = match outcome {
+        FetchOutcome::Failed { remote, error } => FetchOutcome::Failed {
+            remote,
+            error: with_attempts(error, attempts),
+        },
+        other => other,
+    };
+    (outcome, attempts)
+}
+
+/// `error` with ` (after N attempts)` appended when more than one was made.
+pub(crate) fn with_attempts(error: String, attempts: u32) -> String {
+    if attempts > 1 {
+        format!("{error} (after {attempts} attempts)")
+    } else {
+        error
+    }
+}
+
+/// The retry loop behind [`fetch_with_retry`], for any outcome type.
+///
+/// Why (#351): `tga pr-commits` retries inside a wall-clock deadline and has
+/// its own outcome type; both callers share one loop, policy and classifier.
+/// What: `error_of` returns the error text of a failed outcome. `fits(d)` says
+/// whether an attempt could still start after waiting `d`: it is asked before
+/// each wait, so no useless wait starts, and again with zero after it, in case
+/// the wait overran. When it refuses, the last outcome is returned.
+/// `wait(outcome, attempt, delay)` logs the failure and sleeps. A transient
+/// failure left without a further retry counts as exhausted in `budget`.
+/// Test: `tests::retryable_failure_then_success`,
+/// `pr_commit_list_tests::attempts_and_waits_stay_inside_the_deadline`.
+pub(crate) fn retry_transient<T>(
+    mut attempt: impl FnMut() -> T,
+    error_of: impl Fn(&T) -> Option<&str>,
+    policy: RetryPolicy,
+    budget: &mut RetryBudget,
+    fits: impl Fn(Duration) -> bool,
+    mut wait: impl FnMut(&T, u32, Duration),
+) -> (T, u32) {
     let retries_on = !budget.is_tripped() && policy.max_attempts > 1;
     let max = if retries_on { policy.max_attempts } else { 1 };
     let mut attempts = 0u32;
@@ -210,36 +276,23 @@ pub fn fetch_with_retry(
     loop {
         attempts += 1;
         let outcome = attempt();
-        let retryable = matches!(&outcome, FetchOutcome::Failed { error, .. }
-            if is_retryable_fetch_error(error));
+        let retryable = error_of(&outcome).is_some_and(is_retryable_fetch_error);
         if retryable && attempts < max {
             let delay = policy
                 .delay(attempts, clock_jitter())
                 .max(last_delay)
                 .min(policy.max_delay());
-            last_delay = delay;
-            if let FetchOutcome::Failed { remote, error } = &outcome {
-                warn!(
-                    remote,
-                    error,
-                    attempt = attempts,
-                    ?delay,
-                    "transient fetch failure; retrying"
-                );
+            if fits(delay) {
+                last_delay = delay;
+                wait(&outcome, attempts, delay);
+                if fits(Duration::ZERO) {
+                    continue;
+                }
             }
-            sleep(delay);
-            continue;
         }
         if retries_on {
             budget.record(retryable);
         }
-        let outcome = match outcome {
-            FetchOutcome::Failed { remote, error } if attempts > 1 => FetchOutcome::Failed {
-                remote,
-                error: format!("{error} (after {attempts} attempts)"),
-            },
-            other => other,
-        };
         return (outcome, attempts);
     }
 }

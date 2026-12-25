@@ -61,7 +61,7 @@
 # per-run directory beneath ~/.taudit-acceptance, so `taudit distribute`'s
 # refusal to overwrite an existing package never triggers — there is never a
 # package already at the destination. Two consecutive runs are two
-# independent scratch trees. Nothing under ~/duetto/audit is ever touched.
+# independent scratch trees. Nothing under ~/trusty-audit is ever touched.
 #
 # NOT under `mktemp -d`: see the note above. `~/.taudit-acceptance` is a
 # location `trusty-search` permits, which is the point — the script must be

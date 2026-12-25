@@ -1,7 +1,7 @@
 //! Per-engineer-per-week quality scoring (1–5 T-shirt, parallel to effort).
 //!
 //! Implements the v1 quality metric from issue #377 so downstream warehouses
-//! (e.g. Duetto cto analytics) can report a Quality column alongside the
+//! (e.g. a CTO analytics warehouse) can report a Quality column alongside the
 //! existing Effort T-shirt.
 //!
 //! # Formula orientation (v1)
