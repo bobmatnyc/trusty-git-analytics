@@ -100,6 +100,8 @@ impl Database {
         let resolved = expand_path(path);
         debug!(path = %resolved.display(), "opening database");
         let conn = Connection::open(&resolved)?;
+        // #334: an interrupted run commits nothing more before it exits.
+        crate::core::interrupt::hold_commits(&conn)?;
         Self::apply_pragmas(&conn)?;
         let mut db = Database { conn };
         migrations::run(&mut db.conn)?;

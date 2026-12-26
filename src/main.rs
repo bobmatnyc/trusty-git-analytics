@@ -274,6 +274,8 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(run());
+    // #334: an interrupted run never returns its result; the watcher ends it.
+    tga::core::interrupt::hold_if_interrupted();
     // Drop idle background tasks (e.g. reqwest's keep-alive connection pool)
     // immediately rather than waiting on the runtime's default drop, which
     // would block until those tasks wind down on their own.
@@ -344,6 +346,22 @@ async fn run() -> anyhow::Result<()> {
             .with_env_filter(env_filter)
             .with_writer(std::io::stderr)
             .init();
+    }
+
+    // #334: the commands that run collect phases log each open phase's end on
+    // SIGTERM/SIGINT; every other command keeps the default signal action.
+    if matches!(
+        cli.command,
+        Commands::Collect(_) | Commands::Analyze(_) | Commands::Audit(_) | Commands::Tui(_)
+    ) {
+        let logs = log_capture.clone();
+        let installed = tga::core::interrupt::install(move || {
+            commands::tui::release_screen(&logs);
+            tga::collect::phase_progress::cut_short_all();
+        });
+        if let Err(e) = installed {
+            tracing::warn!("a signal will end tga without phase end lines: {e}");
+        }
     }
 
     // Update check: tga has no MCP stdio transport — all other subcommands are

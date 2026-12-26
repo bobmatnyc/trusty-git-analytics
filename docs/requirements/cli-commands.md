@@ -79,6 +79,27 @@ retries, or any other sync failure is a stage failure: `collect` prints it as
 an `error:` line and exits non-zero after its remaining stages. See
 [collection.md](collection.md#linear-bulk-sync-in-collect-190).
 
+#### Collect phase lines and signals (#334)
+
+The PR fetch and the GitHub reviewer pass log `collect phase started`,
+`collect phase progress` and `collect phase ended` on stderr. They are info
+level, and the default level is `warn`: pass `--log info` or `-v`, or set
+`RUST_LOG=info`. The end line of a phase that stopped early
+(`outcome="cut_short"`) is warn level, so it also shows by default.
+
+SIGTERM and SIGINT during `tga collect`, `analyze`, `audit` and `tui`:
+
+- Every phase in progress logs its `cut_short` end line with its elapsed time.
+- tga then ends by that same signal (status 143 or 130 in a shell), at most
+  3 s after it arrived, even when a git fetch, a database write or the log
+  stream is stuck. A second signal shortens that to 1 s after the first. If
+  the log stream is stuck, the end lines may be missing.
+- Nothing is committed to the database after the signal, so the run row stays
+  unfinished and no marker advances, as after a hard kill.
+
+SIGKILL cannot be caught: it ends tga at once with no end line. Windows builds
+do not handle signals.
+
 ### `tga classify`
 
 Stage 2 only — run classification cascade against cached commits.
