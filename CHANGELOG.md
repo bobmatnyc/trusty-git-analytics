@@ -6,6 +6,44 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [10.16.0] — 2026-12-26
+
+### Upgrade notes
+
+- Back up the database before the first run. Migration v48 adds the `pr_list_watermarks` table, and any command that opens the database for writing applies it on its first open. Stop every tga process first, and copy the `-wal` file with the database if one is present. A `--dry-run` never migrates the file: `tga collect` and `tga analyze` dry runs do not read it, and every other dry run on a database below v48 stops with an error that names the pending migration.
+- tga 10.15.x can still open a database at v48. Its migration runner applies only the migrations above the stored version and has no check for a schema newer than the binary. v48 only adds a table, which 10.15.x does not read or write. There is no down migration; to return to schema v47, restore the backup.
+- The first `tga collect` lists every GitHub repository's pull requests in full, because no watermark is stored yet. Later runs are incremental. A pull request missed while the list shifted during a walk, or a changed field that does not move `updated_at`, needs `tga collect --full-pr-list`.
+- SIGTERM and SIGINT no longer end `tga collect`, `tga analyze`, `tga audit` and `tga tui` at once: the exit can take up to 3 s. The exit status is unchanged (143 or 130 in a shell). A supervisor that follows SIGTERM with SIGKILL must allow more than 3 s for the end lines to appear.
+- The collect phase start, progress and normal end lines are info level, and the default level is `warn`. Pass `--log info` or `-v`, or set `RUST_LOG=info`, to see them.
+- A failed or timed-out pull-head fetch alone no longer makes `tga pr-commits` exit 1. Read the new `fetch:` counts in the summary line to detect it.
+
+### Breaking
+
+- These changes break the library API. The version stays 10.16.0, not 11.0.0, because tga uses internal version numbering: a feature bumps the minor version, and a break does not bump the major version (`docs/PUBLISHING.md`, "Versioning policy").
+  - `tga::commands::args::CollectArgs` has a new public field, `full_pr_list: bool`. A struct literal needs it; `false` gives the incremental listing (#337).
+  - `tga::commands::pr_commits::PrCommitsArgs` has a new public field, `fetch_timeout: Option<u64>`. A struct literal that names every field needs it; `None` means 120 s (#335).
+  - `tga::collect::pr_commit_list::RunSummary` has a new public field, `fetch: FetchCounts`. A struct literal that names every field needs it (#335).
+  - `tga::collect::pr_commit_list::RunOptions` has a new public field, `fetch_deadline: Duration`. A struct literal that names every field needs it; the default is 120 s (#335).
+  - `tga::collect::git::fetch::fetch_refspecs` takes 5 parameters instead of 4: `timeout` is now `socket_timeout`, and a wall-clock `deadline: Duration` follows it. It returns `Result<BoundedFetch>` instead of `Result<FetchOutcome>` (#335).
+
+### Added
+
+- `tga collect` now logs `collect phase started`, `collect phase progress` and `collect phase ended` info lines for the PR fetch (`pr-fetch`, `github-pr-list`) and the GitHub reviewer pass (`github-reviewers`). A progress line names the phase, the repository in flight, done/total and elapsed seconds. It prints every `github.progress_log_every` items (default 25; `0` turns the count lines off) and at least every 60 s. A phase that stops early logs its end as `cut_short`, at warn level. The other lines are info level, so the default `warn` level hides them; pass `--log info` or `-v`, or set `RUST_LOG=info` (#334).
+- SIGTERM and SIGINT during `tga collect`, `tga analyze`, `tga audit` and `tga tui` log the `cut_short` end line of every phase in progress. tga then ends by that signal within 3 s, even when a call is stuck, or within 1 s of the first signal when a second one arrives. It commits nothing to the database after the signal. SIGKILL cannot be caught, so it logs no end line. On Windows signals are not handled (#334).
+
+### Fixed
+
+- `tga pr-commits` bounds each repository's pull-head fetch with a wall-clock limit, `--fetch-timeout <SECS>` (default 120). libgit2's progress, credential and ref-update callbacks abort a fetch past the limit, and the socket timeout is clamped to it, so a stuck or trickling remote can no longer hold the run for minutes. A fetch that times out or fails logs one warning naming the repository, and the repository falls back to its local refs instead of failing; the run continues. The summary line adds `fetch: N fetched, N timed out, N failed, N skipped` (Refs #335).
+- `tga pr-commits` retries a transient pull-head fetch failure, such as `unexpected EOF`, with the same default policy as `collect` (up to 2 retries, one retry budget per run). `--fetch-timeout` covers all attempts and waits together: a retry gets only the time that is left, and a fetch that uses up the limit is not retried. When the retries fail, the repository uses its local refs and keeps its stored lists, as before (Refs #351).
+
+### Changed
+
+- `tga collect` stores each repository's pull requests as soon as that repository's listing ends, in one transaction, instead of after every repository of every provider is listed. A collect killed mid-listing keeps every repository listed before the kill (#337).
+- The GitHub PR listing is ordered by last update and stops after the first page holding a pull request updated before the repository's watermark, stored in the new `pr_list_watermarks` table (migration 48). A repository with no watermark, and every repository under the new `tga collect --full-pr-list` flag, is listed in full. A listing stopped by an error, a rate limit or the page cap keeps the old watermark (#337).
+- Test data only: the recorded history fixture `tests/fixtures/trusty-tools-history.jsonl` now carries placeholder addresses under `example.com` and a placeholder hostname, one placeholder per original address, and the identity-resolver tests use plainly invented contractor names. No runtime behaviour changes (Refs #344).
+- Test data only: the recorded history fixture `tests/fixtures/trusty-tools-history.jsonl` no longer carries private organisation, project, host, account or personal names; each distinct original has one invented placeholder. Row count, order and keys are unchanged. One ticket id in `tests/fixtures/classify_golden.tsv` and the probe pattern in `tests/agentic_detection_corpus_configured.rs` follow their placeholders; every classification verdict and runtime behaviour stay the same (Refs #344).
+- Clippy and rustfmt pass on Rust 1.101: two `bool::then` calls in `tga eval` scoring became `then_some`, and three test files were reformatted. No behaviour change (Refs #352).
+
 ## [10.15.2] — 2026-12-23
 
 ### Changed
