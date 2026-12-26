@@ -68,7 +68,18 @@ Stage 1 only — extract git data and external APIs into SQLite cache.
 | `--from <DATE>` | — | |
 | `--to <DATE>` | — | |
 | `--force` | false | Override `weekly_fetch_status` immutability |
+| `--full-pr-list` | false | List every pull request of every GitHub repository, ignoring the stored per-repository watermark (#337) |
 | `--log <LEVEL>` | warn | (global) |
+
+PR listing (#337): each repository's pull requests are stored, in one
+transaction, as soon as that repository's listing ends, so a collect killed
+mid-listing keeps every repository listed before the kill. The GitHub listing
+is ordered by last update (`sort=updated&direction=desc`) and stops after the
+first page holding a pull request updated before the repository's watermark in
+`pr_list_watermarks`. A repository with no watermark is listed in full.
+`--full-pr-list` lists every repository in full for one run and still stores
+fresh watermarks. See
+[collection.md](collection.md#incremental-fetch).
 
 Linear bulk sync (#190): with `linear.sync_on_collect: true`, `collect` (and
 `analyze`) also runs the work of `tga linear sync --entities`: every

@@ -16,14 +16,19 @@
 //! feed; the fault severities are covered by
 //! `crate::commands::collect::tests::a_failed_stage_makes_collect_exit_non_zero`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::info;
 
 use crate::collect::collector::CollectionStats;
 use crate::collect::errors::Result;
 use crate::collect::phase_progress::{PhaseOutcome, PhaseProgress};
+use crate::collect::pr_listing::{
+    store_batch, watermarks_for_run, PrBatch, PrListing, PR_BATCH_QUEUE,
+};
 use crate::collect::pr_provider::PrProvider;
 use crate::core::db::Database;
 use crate::core::models::PullRequest;
@@ -51,12 +56,71 @@ use crate::core::models::PullRequest;
 /// #334: the drain is the `pr-fetch` phase of [`PhaseProgress`], one item per
 /// provider.
 ///
+/// #337: this is the end-of-run path only — the streamed drain with no
+/// batches. The collector calls [`drain_streamed_pull_requests`].
+///
 /// Test: `tests::blank_head_ref_is_recorded_as_a_skipped_item`,
 /// `tests::a_pr_list_404_is_a_counted_warning_not_a_stage_failure`,
 /// `tests::a_pr_list_403_fails_the_stage_once`,
 /// `crate::collect::github_pipeline::progress_tests::the_pr_fetch_logs_start_progress_and_end_per_repo`.
+#[cfg(test)]
 pub(super) async fn drain_and_store_pull_requests(
+    set: JoinSet<(String, Result<Vec<PullRequest>>)>,
+    providers: &[Arc<dyn PrProvider + Send + Sync>],
+    db: &mut Database,
+    stats: &mut CollectionStats,
+) {
+    let (sink, batches) = mpsc::channel(1);
+    drop(sink);
+    drain_streamed_pull_requests(set, batches, providers, db, stats).await;
+}
+
+/// The spawned PR listings: each task returns its provider name and any rows
+/// it did not stream.
+pub(super) type ListingTasks = JoinSet<(String, Result<Vec<PullRequest>>)>;
+
+/// Spawn one streamed listing per provider (#337).
+///
+/// What: each provider gets a [`PrListing`] over one shared channel, carrying
+/// its stored watermarks from [`watermarks_for_run`] (none when `full`). The
+/// returned receiver closes once every listing task has ended.
+/// Test: `crate::collect::pr_listing::pr_listing_tests::an_incremental_walk_stops_at_the_watermark_page`.
+pub(super) fn spawn_listings(
+    providers: &[Arc<dyn PrProvider + Send + Sync>],
+    db: &Database,
+    full: bool,
+) -> (ListingTasks, mpsc::Receiver<PrBatch>) {
+    let (sink, batches) = mpsc::channel(PR_BATCH_QUEUE);
+    let mut set = JoinSet::new();
+    for p in providers {
+        let p = Arc::clone(p);
+        let name = p.name().to_string();
+        let listing = PrListing::new(sink.clone(), watermarks_for_run(db, &name, full));
+        set.spawn(async move {
+            let result = p.list_pull_requests(listing).await;
+            (name, result)
+        });
+    }
+    (set, batches)
+}
+
+/// Await every spawned pull-request listing, storing each repository's batch
+/// as it arrives (#337).
+///
+/// Why: the end-of-run store lost every PR row of a collect killed
+/// mid-listing. Storing each [`PrBatch`] when it arrives keeps every
+/// repository listed before the kill.
+/// What: alternates between `batches` (preferred) and `set`. Each batch is
+/// stored by [`store_batch`] in its own transaction with its watermark; a
+/// failed store is a stage failure naming the repository. Each finished task
+/// is handled as [`drain_and_store_pull_requests`] describes, and any rows
+/// it returned are stored at that point. Blank head refs (#5734) are counted
+/// over both paths and recorded once per provider at the end.
+/// Test: `crate::collect::pr_listing::pr_listing_tests::an_aborted_collect_keeps_every_repo_listed_before_the_abort`,
+/// plus every test of [`drain_and_store_pull_requests`].
+pub(super) async fn drain_streamed_pull_requests(
     mut set: JoinSet<(String, Result<Vec<PullRequest>>)>,
+    mut batches: mpsc::Receiver<PrBatch>,
     providers: &[Arc<dyn PrProvider + Send + Sync>],
     db: &mut Database,
     stats: &mut CollectionStats,
@@ -64,7 +128,19 @@ pub(super) async fn drain_and_store_pull_requests(
     // #334: one line per provider, plus the heartbeat while they all run.
     let progress = PhaseProgress::start("pr-fetch", set.len(), 1);
     let failures_before = stats.errors.len();
-    while let Some(joined) = set.join_next().await {
+    let mut blank: BTreeMap<String, usize> = BTreeMap::new();
+    loop {
+        // #337: a batch is stored before a finished task is handled, so a
+        // provider's rows land as soon as each repository is listed.
+        let joined = tokio::select! {
+            biased;
+            Some(batch) = batches.recv() => {
+                store_streamed(&batch, providers, db, stats, &mut blank);
+                continue;
+            }
+            joined = set.join_next() => joined,
+        };
+        let Some(joined) = joined else { break };
         let (provider_name, fetch_result) = match joined {
             Ok(t) => t,
             Err(e) => {
@@ -87,7 +163,7 @@ pub(super) async fn drain_and_store_pull_requests(
             ));
             continue;
         };
-        record_blank_head_refs(stats, &provider_name, &prs);
+        *blank.entry(provider_name.clone()).or_default() += count_blank_head_refs(&prs);
         // #6084: a walk that stopped at a cap returns rows that look complete.
         // Recording each notice is what keeps the shortfall visible.
         for notice in provider.fetch_notices() {
@@ -105,6 +181,13 @@ pub(super) async fn drain_and_store_pull_requests(
                 stats.fail_stage(format!("{provider_name} PR store failed: {e}"));
             }
         }
+    }
+    // #337: every task has ended, so every sender is gone; store what is left.
+    while let Ok(batch) = batches.try_recv() {
+        store_streamed(&batch, providers, db, stats, &mut blank);
+    }
+    for (provider_name, n) in &blank {
+        record_blank_count(stats, provider_name, *n);
     }
     // #334: any fault recorded by this drain makes the phase partial.
     progress.finish(if stats.errors.len() > failures_before {
@@ -124,16 +207,62 @@ pub(super) async fn drain_and_store_pull_requests(
 /// count. `None` is skipped: that is "no claim made", not a fault.
 /// Test: `tests::blank_head_ref_is_recorded_as_a_skipped_item`,
 /// `tests::absent_head_ref_is_not_a_fault`.
+#[cfg(test)]
 fn record_blank_head_refs(stats: &mut CollectionStats, provider: &str, prs: &[PullRequest]) {
-    let blank = prs
-        .iter()
+    record_blank_count(stats, provider, count_blank_head_refs(prs));
+}
+
+/// Pull requests in `prs` whose provider claimed an empty source branch.
+fn count_blank_head_refs(prs: &[PullRequest]) -> usize {
+    prs.iter()
         .filter(|p| p.head_ref.as_deref() == Some(""))
-        .count();
+        .count()
+}
+
+/// Record ONE `skip_item` naming `blank` empty source branches, if any.
+fn record_blank_count(stats: &mut CollectionStats, provider: &str, blank: usize) {
     if blank > 0 {
         stats.skip_item(format!(
             "{provider}: {blank} pull request(s) reported an empty source branch; \
              no branch ticket key harvested for them"
         ));
+    }
+}
+
+/// Store one streamed batch through its provider (#337).
+///
+/// A batch naming no registered provider, or a failed store, is a stage
+/// failure naming the repository; the transaction leaves nothing of it.
+fn store_streamed(
+    batch: &PrBatch,
+    providers: &[Arc<dyn PrProvider + Send + Sync>],
+    db: &Database,
+    stats: &mut CollectionStats,
+    blank: &mut BTreeMap<String, usize>,
+) {
+    let Some(provider) = providers.iter().find(|p| p.name() == batch.provider) else {
+        stats.fail_stage(format!(
+            "internal: no provider registered for '{}' when storing PRs",
+            batch.provider
+        ));
+        return;
+    };
+    *blank.entry(batch.provider.clone()).or_default() += count_blank_head_refs(&batch.prs);
+    match store_batch(db, provider.as_ref(), batch) {
+        Ok(n) => {
+            info!(
+                provider = %batch.provider,
+                repository = %batch.repository,
+                prs = n,
+                watermark_advanced = batch.watermark.is_some(),
+                "stored pull requests"
+            );
+            stats.prs_fetched += n;
+        }
+        Err(e) => stats.fail_stage(format!(
+            "{} PR store failed for {}: {e}",
+            batch.provider, batch.repository
+        )),
     }
 }
 

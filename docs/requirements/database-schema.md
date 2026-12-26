@@ -461,6 +461,26 @@ no pull request.
 
 ---
 
+### `pr_list_watermarks`
+
+One row per `(provider, repository)` whose last PR listing ended cleanly. Migration
+`0048_pr_list_watermarks.sql` (#337).
+
+| Column | Type | Nullable | Description |
+|--------|------|----------|-------------|
+| `provider` | TEXT | no | `pull_requests.provider`; part of the primary key |
+| `repository` | TEXT | no | `pull_requests.repository`, same spelling; part of the primary key |
+| `listed_through` | TEXT | no | Newest provider `updated_at` the last complete listing saw (RFC 3339) |
+| `listed_at` | TEXT | no | Local time the row was written (RFC 3339) |
+
+The GitHub listing stops at the first page holding a pull request updated before
+`listed_through`. A row is written in the same transaction as the repository's
+`pull_requests` rows, and only when the listing had no HTTP error, rate limit or page cap.
+`tga collect --full-pr-list` ignores the table for one run and rewrites it. See
+[collection.md](collection.md#incremental-fetch).
+
+---
+
 ### `pr_reviewer_fetch_failures`
 
 One row per GitHub pull request whose most recent reviewer fetch answered HTTP 403 or
@@ -1125,6 +1145,7 @@ Migrations live in `src/core/db/sql/` and are registered in
 | 45 | `0045_collect_run_reviewer_faults.sql` | `collect_run_reviewer_faults` table (#314) |
 | 46 | `0046_pr_reviewer_fetch_failures.sql` | `pr_reviewer_fetch_failures` table (#320) |
 | 47 | `0047_pr_commit_list.sql` | `pr_commit_shas`, `pr_commit_list_status`, `pr_commit_list_total` columns on `pull_requests` (#329) |
+| 48 | `0048_pr_list_watermarks.sql` | `pr_list_watermarks` table (#337) |
 
 Migrations 17 and 21 carry a `PRAGMA table_info` pre-flight guard, because a pre-release
 build may already have added their columns and SQLite has no
@@ -1133,4 +1154,4 @@ module — `v17.rs` and `v21.rs` — so their `.sql` files are read as reference
 executed. Migration 21's registry entry carries an empty `sql` string to make that
 explicit.
 
-Future migrations continue from `0047_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.
+Future migrations continue from `0048_*.sql`. Rows 28–35, 39 and 43 are not yet listed here; each SQL file's header describes it.

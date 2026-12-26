@@ -197,6 +197,7 @@ async fn collect_stage(
         .with_force(args.force)
         .with_no_fetch(args.no_fetch)
         .with_force_refresh_prs(args.force_refresh_prs)
+        .with_full_pr_list(args.full_pr_list)
         .with_skip_tag_reachability(args.skip_tag_reachability)
         .with_head_only(args.head_only)
         .with_branches(args.branch)

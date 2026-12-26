@@ -118,8 +118,29 @@ Server / Data Center is **not** supported.
 
 ### Incremental Fetch
 
-For each repo, the most recent `pull_request_cache.cached_at` is queried and used as the
-`since` parameter to `/repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc`.
+Implemented in #337 (`src/collect/pr_listing.rs`). GitHub's `/pulls` endpoint has no
+`since` parameter, so the listing uses the order instead:
+
+- Every repository is listed with
+  `/repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc`.
+- The walk stops after the first page holding a pull request whose `updated_at` is
+  strictly before the repository's watermark (`pr_list_watermarks.listed_through`).
+  Every later page is older still. A repository with no watermark is walked to the end.
+- When a repository's walk ends, its rows are sent to the collector and stored in one
+  transaction. The same transaction writes the new watermark: the newest `updated_at`
+  the walk saw, never earlier than the old one. A walk stopped by an HTTP error, a rate
+  limit or the page cap stores its rows and leaves the old watermark.
+- `tga collect --full-pr-list` ignores every watermark for one run and stores fresh
+  ones from the full listing.
+  - The listing pages by page number. When a row on an already-read page leaves the list
+    during the walk (for example a deleted pull request), every later row shifts one
+    place up and one row falls between two pages. If that row is not updated again, it
+    stays outside every later incremental listing. Only a full listing recovers it.
+  - A column backfill, or a refresh of fields whose change does not bump `updated_at`,
+    also needs a full listing.
+
+Bitbucket repositories are stored per repository the same way, with no watermark: their
+listing is always full.
 
 ### Open PR TTL Refresh
 
