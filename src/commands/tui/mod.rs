@@ -82,6 +82,18 @@ fn restore_terminal() {
     );
 }
 
+/// Give the terminal back and send `tracing` to stderr again, if the TUI holds
+/// them (#334: a signal ends the process without the teardown in [`run`]).
+///
+/// What: does nothing unless `logs` is armed, so it is safe for every command.
+/// Test: side-effect-only terminal glue.
+pub fn release_screen(logs: &LogCapture) {
+    if logs.is_armed() {
+        restore_terminal();
+        logs.disarm();
+    }
+}
+
 /// Wrap the current panic hook so a panic never leaves the terminal wedged.
 ///
 /// Why: a panic inside the draw loop unwinds past every `leave_tui` call, and

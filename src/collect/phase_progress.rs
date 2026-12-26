@@ -6,12 +6,13 @@
 //! What: [`PhaseProgress`] logs one start line, a progress line every N items
 //! and at least once per [`HEARTBEAT`], and one end line with the elapsed time.
 //! A phase dropped before [`PhaseProgress::finish`] (an early return, or a
-//! cancelled future) still logs its end line, as `cut_short`.
+//! cancelled future) still logs its end line, as `cut_short`. On a signal
+//! `Drop` does not run, so [`cut_short_all`] logs those lines instead.
 //! Test: `crate::collect::phase_progress_tests`,
 //! `crate::collect::github_pipeline::progress_tests`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn, Instrument as _};
@@ -77,6 +78,62 @@ impl Shared {
             "collect phase progress"
         );
     }
+
+    fn log_end(&self, outcome: PhaseOutcome) {
+        if outcome == PhaseOutcome::CutShort {
+            warn!(
+                phase = self.phase,
+                outcome = outcome.as_str(),
+                repo = %self.current(),
+                done = self.done(),
+                total = self.total,
+                elapsed_s = %self.elapsed_s(),
+                "collect phase ended"
+            );
+        } else {
+            info!(
+                phase = self.phase,
+                outcome = outcome.as_str(),
+                done = self.done(),
+                total = self.total,
+                elapsed_s = %self.elapsed_s(),
+                "collect phase ended"
+            );
+        }
+    }
+}
+
+/// Every phase that has logged its start and not yet its end.
+struct OpenPhases {
+    phases: Vec<Arc<Shared>>,
+    /// Set by [`cut_short_all`]: the process is about to exit.
+    closing: bool,
+}
+
+/// #334: process-wide, because a signal must reach phases on any task.
+static OPEN_PHASES: Mutex<OpenPhases> = Mutex::new(OpenPhases {
+    phases: Vec::new(),
+    closing: false,
+});
+
+fn open_phases() -> MutexGuard<'static, OpenPhases> {
+    OPEN_PHASES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Log the end of every open phase as `cut_short`, just before the process
+/// exits on a signal (#334).
+///
+/// Why: a signal ends the process without running `Drop`, and phases live on
+/// spawned tasks that no caller can reach.
+/// What: each open phase logs its end line once, here or in its own `end`. A
+/// phase started afterwards logs its start and its cut-short end together.
+/// Test: `tests/collect_interrupt.rs`.
+pub fn cut_short_all() {
+    let mut open = open_phases();
+    open.closing = true;
+    for phase in open.phases.drain(..) {
+        phase.log_end(PhaseOutcome::CutShort);
+    }
 }
 
 /// One logged collect phase: start line, progress lines, end line.
@@ -96,7 +153,6 @@ pub struct PhaseProgress {
     shared: Arc<Shared>,
     every: usize,
     heartbeat: Option<tokio::task::JoinHandle<()>>,
-    ended: bool,
 }
 
 impl PhaseProgress {
@@ -112,7 +168,6 @@ impl PhaseProgress {
         every: u32,
         period: Duration,
     ) -> Self {
-        info!(phase, total, "collect phase started");
         let shared = Arc::new(Shared {
             phase,
             total,
@@ -120,6 +175,16 @@ impl PhaseProgress {
             current: Mutex::new(String::new()),
             started: Instant::now(),
         });
+        {
+            // #334: start line and registration are one step for `cut_short_all`.
+            let mut open = open_phases();
+            info!(phase, total, "collect phase started");
+            if open.closing {
+                shared.log_end(PhaseOutcome::CutShort);
+            } else {
+                open.phases.push(Arc::clone(&shared));
+            }
+        }
         // #334: no runtime means no heartbeat, never a panic.
         let heartbeat = tokio::runtime::Handle::try_current().ok().map(|rt| {
             let s = Arc::clone(&shared);
@@ -141,7 +206,6 @@ impl PhaseProgress {
             shared,
             every: every as usize,
             heartbeat,
-            ended: false,
         }
     }
 
@@ -170,33 +234,19 @@ impl PhaseProgress {
     }
 
     fn end(&mut self, outcome: PhaseOutcome) {
-        if self.ended {
-            return;
-        }
-        self.ended = true;
         if let Some(h) = self.heartbeat.take() {
             h.abort();
         }
-        let s = &self.shared;
-        if outcome == PhaseOutcome::CutShort {
-            warn!(
-                phase = s.phase,
-                outcome = outcome.as_str(),
-                repo = %s.current(),
-                done = s.done(),
-                total = s.total,
-                elapsed_s = %s.elapsed_s(),
-                "collect phase ended"
-            );
-        } else {
-            info!(
-                phase = s.phase,
-                outcome = outcome.as_str(),
-                done = s.done(),
-                total = s.total,
-                elapsed_s = %s.elapsed_s(),
-                "collect phase ended"
-            );
+        // #334: whoever removes the phase logs its end, so it is logged once.
+        // Logging under the lock makes `cut_short_all` wait for a line that
+        // another thread is writing.
+        let mut open = open_phases();
+        if let Some(i) = open
+            .phases
+            .iter()
+            .position(|p| Arc::ptr_eq(p, &self.shared))
+        {
+            open.phases.remove(i).log_end(outcome);
         }
     }
 }
