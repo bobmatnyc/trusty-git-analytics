@@ -11,6 +11,7 @@
 //! - [`db`] — SQLite database wrapper with WAL mode and versioned migrations
 //! - [`errors`] — crate-wide error enum and `Result` alias
 //! - [`inspect`] — live schema reading and the data-handling attestation (#5218)
+//! - [`interrupt`] — bounded exit on SIGTERM and SIGINT (#334)
 //! - [`models`] — domain structs for commits, authors, classifications, etc.
 //! - [`pm_effort`] — PM ticket complexity scoring (#3915)
 //! - [`pm_work`] — PM ticket meaningfulness classification (#3916)
@@ -27,6 +28,7 @@ pub mod email;
 pub mod errors;
 pub mod http;
 pub mod inspect;
+pub mod interrupt;
 pub mod models;
 pub mod pm_effort;
 pub mod pm_work;

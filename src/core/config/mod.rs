@@ -1285,6 +1285,19 @@ pub struct GithubConfig {
     #[serde(default = "default_review_fetch_max_prs")]
     pub review_fetch_max_prs: u32,
 
+    /// Items between two `collect phase progress` lines in the GitHub PR
+    /// fetch (repositories) and the reviewer pass (pull requests); default
+    /// 25. `0` turns the count-based lines off; the 60 s heartbeat stays.
+    ///
+    /// Why: #334 — both phases ran silent for up to 84 minutes, so a slow
+    /// weekly could not name its slow step.
+    /// What: the `every` argument of
+    /// [`crate::collect::phase_progress::PhaseProgress::start`].
+    /// Test: `crate::collect::github_pipeline::progress_tests`.
+    // #334: progress cadence for the post-walk GitHub phases.
+    #[serde(default = "default_progress_log_every")]
+    pub progress_log_every: u32,
+
     /// Optional override regex for detecting GitHub issue / PR references
     /// in commit messages.
     ///
@@ -1368,6 +1381,11 @@ fn default_review_fetch_concurrency() -> u32 {
 // #245: default cap on one reviewer pass.
 fn default_review_fetch_max_prs() -> u32 {
     500
+}
+
+// #334: one progress line per 25 repositories or pull requests.
+fn default_progress_log_every() -> u32 {
+    25
 }
 
 /// Bitbucket Cloud API integration settings.

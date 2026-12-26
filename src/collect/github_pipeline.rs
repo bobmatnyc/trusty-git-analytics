@@ -27,6 +27,7 @@ use crate::collect::github::reviewer_store::{
 };
 use crate::collect::github::types::GitHubReview;
 use crate::collect::github::GitHubClient;
+use crate::collect::phase_progress::{PhaseOutcome, PhaseProgress};
 use crate::core::config::GithubConfig;
 use crate::core::db::{Database, ReviewerFaultCounts};
 
@@ -239,9 +240,12 @@ async fn fetch_reviews(
     client: &GitHubClient,
     prs: &[(i64, String, u64)],
     concurrency: usize,
+    progress: &PhaseProgress,
 ) -> Vec<(i64, String, u64, ReviewFetch)> {
     futures::stream::iter(prs.iter().cloned())
         .map(|(pr_db_id, repository, pr_number)| async move {
+            // #334: name the repository in flight for the heartbeat line.
+            progress.begin(&repository);
             // Parse (owner, repo) from the stored repository slug.
             let outcome = match repository.split_once('/') {
                 Some((o, r)) if !o.is_empty() && !r.is_empty() => {
@@ -264,6 +268,7 @@ async fn fetch_reviews(
                     ),
                 },
             };
+            progress.item_done();
             (pr_db_id, repository, pr_number, outcome)
         })
         .buffer_unordered(concurrency)
@@ -293,6 +298,10 @@ async fn fetch_reviews(
 /// `a_reviewer_fetch_403_is_a_named_warning_not_a_stage_failure`,
 /// `a_reviewer_fetch_5xx_or_401_still_fails_the_stage_once`,
 /// `fetch_reviewers_concurrency_upserts_all`.
+///
+/// #334: the pass runs as the `github-reviewers` phase of
+/// [`PhaseProgress`]: start, progress and end lines, `partial` when any PR
+/// was not fetched. Test: `progress_tests::the_reviewer_pass_logs_start_progress_and_end`.
 async fn ingest_reviews(
     db: &mut Database,
     gh_client: &GitHubClient,
@@ -303,9 +312,19 @@ async fn ingest_reviews(
     // #245: one wall clock for the whole pass, captured before any fetch; it
     // is the marker only for a PR whose `updated_at` is unknown.
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
-    let fetched = fetch_reviews(gh_client, prs, concurrency).await;
+    // #334: the reviewer pass logged nothing until it ended.
+    let progress = PhaseProgress::start("github-reviewers", prs.len(), gh_client.progress_every());
+    let fetched = fetch_reviews(gh_client, prs, concurrency, &progress).await;
+    let all_fetched = fetched
+        .iter()
+        .all(|(_, _, _, f)| matches!(f, ReviewFetch::Fetched(_)));
     let notices = gh_client.fetch_notices();
     record_review_outcomes(db, fetched, prs.len(), &checked_at, notices, stats);
+    progress.finish(if all_fetched {
+        PhaseOutcome::Complete
+    } else {
+        PhaseOutcome::Partial
+    });
 }
 
 /// Store fetched reviews and turn the failures into faults and counts.
@@ -476,6 +495,11 @@ mod review_select_tests;
 #[path = "github_pipeline_reviewer_fault_tests.rs"]
 mod reviewer_fault_tests;
 
+// #334: phase start, progress and end lines over a multi-repo run.
+#[cfg(test)]
+#[path = "github_pipeline_progress_tests.rs"]
+mod progress_tests;
+
 // #320: a failing reviewer fetch must not starve older PRs under the cap.
 #[cfg(test)]
 #[path = "github_pipeline_retry_horizon_tests.rs"]
@@ -526,6 +550,7 @@ mod tests {
             fetch_pr_reviews: true,
             review_fetch_concurrency: concurrency,
             review_fetch_max_prs: 0,
+            progress_log_every: 0,
             ticket_regex: None,
             fetch_on_reference: false,
             work_items_unavailable: None,

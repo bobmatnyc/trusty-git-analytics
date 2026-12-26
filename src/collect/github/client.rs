@@ -19,6 +19,7 @@ use crate::collect::github::repo_resolver::{
 };
 use crate::collect::github::retry::retry_get;
 use crate::collect::github::types::{ApiPull, GitHubIssue, GitHubPrCommit, GitHubReview};
+use crate::collect::phase_progress::{PhaseOutcome, PhaseProgress};
 use crate::collect::pr_provider::PrProvider;
 // #5734: the PR body is scanned once here and discarded; only the key is kept.
 use crate::collect::ticket::pr_body_ticket_key;
@@ -73,6 +74,9 @@ pub struct GitHubClient {
     /// repositories whose PR list failed; read through
     /// [`PrProvider::fetch_faults`].
     pr_list_faults: std::sync::Mutex<Vec<CollectionFault>>,
+    /// #334: items between two progress lines (`github.progress_log_every`);
+    /// `0` leaves only the heartbeat.
+    progress_every: u32,
 }
 
 /// Compute the JSON-encoded `commit_shas` value for a PR row.
@@ -133,6 +137,7 @@ impl GitHubClient {
             repo_visible: tokio::sync::OnceCell::new(),
             budget: RunBudget::new(),
             pr_list_faults: std::sync::Mutex::new(Vec::new()),
+            progress_every: 0,
         })
     }
 
@@ -156,6 +161,7 @@ impl GitHubClient {
     pub fn new_for_prs(config: &GithubConfig, repos: Vec<(String, String)>) -> Result<Self> {
         // #188: the token comes from the shared resolver, not `config.token`.
         Self::new_for_prs_with_token(repos, resolve_github_token(config))
+            .map(|c| c.with_progress_every(config.progress_log_every))
     }
 
     /// [`Self::new_for_prs`] with an already-resolved token (#188 test seam).
@@ -191,6 +197,19 @@ impl GitHubClient {
     /// cannot be built.
     pub fn new_for_reviews(config: &GithubConfig) -> Result<Self> {
         Self::assemble(resolve_github_token(config), Vec::new())
+            .map(|c| c.with_progress_every(config.progress_log_every))
+    }
+
+    /// Log a progress line every `every` repositories or pull requests (#334).
+    #[must_use]
+    pub fn with_progress_every(mut self, every: u32) -> Self {
+        self.progress_every = every;
+        self
+    }
+
+    /// Items between two progress lines; see [`Self::with_progress_every`].
+    pub(crate) fn progress_every(&self) -> u32 {
+        self.progress_every
     }
 
     /// Charge this client's calls against `budget` instead of its own.
@@ -266,9 +285,16 @@ impl GitHubClient {
         // #246: each org lists on its own share of the run budget, so a rate
         // limit in one org does not truncate the repositories of later orgs.
         let mut orgs = OrgBudgets::new(&self.budget, self.repos.iter().map(|(o, _)| o.as_str()));
+        // #334: the per-repo PR listing logged nothing for up to 84 minutes.
+        let progress =
+            PhaseProgress::start("github-pr-list", self.repos.len(), self.progress_every);
+        let mut stopped_any = false;
         for (owner, repo) in &self.repos {
+            progress.begin(&format!("{owner}/{repo}"));
             let budget = orgs.budget_for(owner);
             let (mut prs, stopped) = self.fetch_pull_requests_for_repo(owner, repo, budget).await;
+            progress.item_done();
+            stopped_any |= stopped.is_some();
             // #146: pages fetched before an error are kept and stored, exactly
             // as a full fetch would store them.
             let prs_kept = prs.len();
@@ -319,6 +345,12 @@ impl GitHubClient {
         for summary in orgs.summaries() {
             self.budget.shared().note_truncation(summary);
         }
+        // #334: a repository whose listing stopped makes the phase partial.
+        progress.finish(if stopped_any {
+            PhaseOutcome::Partial
+        } else {
+            PhaseOutcome::Complete
+        });
         let recorded = faults.into_faults(&PR_LIST_WORDING, self.repos.len());
         *self
             .pr_list_faults

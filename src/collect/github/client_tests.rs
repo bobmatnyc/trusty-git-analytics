@@ -48,6 +48,7 @@ fn gh(repo: Option<&str>, org: Option<&str>) -> GithubConfig {
         fetch_pr_reviews: true,
         review_fetch_concurrency: 1,
         review_fetch_max_prs: 0,
+        progress_log_every: 0,
         ticket_regex: None,
         fetch_on_reference: false,
         work_items_unavailable: None,

@@ -59,6 +59,11 @@ pub mod pr_commit_list;
 #[cfg(test)]
 #[path = "pr_commit_list_tests.rs"]
 mod pr_commit_list_tests;
+// #334: start, progress and end lines for the post-walk phases.
+pub mod phase_progress;
+#[cfg(test)]
+#[path = "phase_progress_tests.rs"]
+mod phase_progress_tests;
 mod pr_pipeline;
 pub mod pr_provider;
 // #6748: the detector-generation re-classification pass, run before the walk.

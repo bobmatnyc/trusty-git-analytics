@@ -23,6 +23,7 @@ use tracing::info;
 
 use crate::collect::collector::CollectionStats;
 use crate::collect::errors::Result;
+use crate::collect::phase_progress::{PhaseOutcome, PhaseProgress};
 use crate::collect::pr_provider::PrProvider;
 use crate::core::db::Database;
 use crate::core::models::PullRequest;
@@ -47,15 +48,22 @@ use crate::core::models::PullRequest;
 /// by design. Collapsing the two would make a broken payload indistinguishable
 /// from a branch harvest that legitimately found nothing.
 ///
+/// #334: the drain is the `pr-fetch` phase of [`PhaseProgress`], one item per
+/// provider.
+///
 /// Test: `tests::blank_head_ref_is_recorded_as_a_skipped_item`,
 /// `tests::a_pr_list_404_is_a_counted_warning_not_a_stage_failure`,
-/// `tests::a_pr_list_403_fails_the_stage_once`.
+/// `tests::a_pr_list_403_fails_the_stage_once`,
+/// `crate::collect::github_pipeline::progress_tests::the_pr_fetch_logs_start_progress_and_end_per_repo`.
 pub(super) async fn drain_and_store_pull_requests(
     mut set: JoinSet<(String, Result<Vec<PullRequest>>)>,
     providers: &[Arc<dyn PrProvider + Send + Sync>],
     db: &mut Database,
     stats: &mut CollectionStats,
 ) {
+    // #334: one line per provider, plus the heartbeat while they all run.
+    let progress = PhaseProgress::start("pr-fetch", set.len(), 1);
+    let failures_before = stats.errors.len();
     while let Some(joined) = set.join_next().await {
         let (provider_name, fetch_result) = match joined {
             Ok(t) => t,
@@ -71,6 +79,8 @@ pub(super) async fn drain_and_store_pull_requests(
                 continue;
             }
         };
+        progress.begin(&provider_name);
+        progress.item_done();
         let Some(provider) = providers.iter().find(|p| p.name() == provider_name) else {
             stats.fail_stage(format!(
                 "internal: no provider registered for '{provider_name}' when storing PRs"
@@ -96,6 +106,12 @@ pub(super) async fn drain_and_store_pull_requests(
             }
         }
     }
+    // #334: any fault recorded by this drain makes the phase partial.
+    progress.finish(if stats.errors.len() > failures_before {
+        PhaseOutcome::Partial
+    } else {
+        PhaseOutcome::Complete
+    });
 }
 
 /// Record pull requests whose provider claimed a source branch and gave an
@@ -226,6 +242,7 @@ mod tests {
             fetch_pr_reviews: false,
             review_fetch_concurrency: 1,
             review_fetch_max_prs: 0,
+            progress_log_every: 0,
             ticket_regex: None,
             fetch_on_reference: false,
             work_items_unavailable: None,
