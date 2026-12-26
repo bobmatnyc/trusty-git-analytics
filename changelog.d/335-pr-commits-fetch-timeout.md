@@ -1,2 +1,0 @@
-Fixed
-- `tga pr-commits` bounds each repository's pull-head fetch with a wall-clock limit, `--fetch-timeout <SECS>` (default 120). libgit2's progress, credential and ref-update callbacks abort a fetch past the limit, and the socket timeout is clamped to it, so a stuck or trickling remote can no longer hold the run for minutes. A fetch that times out or fails logs one warning naming the repository, and the repository falls back to its local refs instead of failing; the run continues. The summary line adds `fetch: N fetched, N timed out, N failed, N skipped` (Refs #335).
